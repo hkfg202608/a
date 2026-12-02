@@ -20,7 +20,9 @@ jobs:
       - name: Compile Sketch
         run: |
           mkdir -p output
-          arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M test.ino --output-dir ./output
+          mkdir -p test
+          mv test.ino test/
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M ./test --output-dir ./output
       - name: Upload Firmware
         uses: actions/upload-artifact@v4
         with:
