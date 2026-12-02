@@ -144,6 +144,8 @@ void task_play(void *param) {
 }
 
 void setup() {
+    disableCore0WDT();
+disableCore1WDT();
     Serial.begin(115200);
     
     pinMode(LED_PIN, OUTPUT);
