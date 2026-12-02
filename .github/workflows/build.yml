@@ -25,8 +25,11 @@ jobs:
           mkdir -p test
           mv test.ino test/
           arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M ./test --output-dir ./output
+      - name: Merge Bin
+        run: |
+          python ~/.arduino15/packages/esp32/tools/esptool_py/4.5.1/esptool.py --chip esp32s3 merge_bin -o output/merged.bin --flash_mode dio --flash_freq 80m --flash_size 16MB 0x0 output/test.ino.bootloader.bin 0x8000 output/test.ino.partitions.bin 0x10000 output/test.ino.bin
       - name: Upload Firmware
         uses: actions/upload-artifact@v4
         with:
           name: esp32-firmware
-          path: ./output/*.bin
+          path: ./output/merged.bin
