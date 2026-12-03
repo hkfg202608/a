@@ -13,7 +13,7 @@
 #define SPK_WS   16
 #define SPK_DOUT 17
 
-#define AUDIO_SR 24000
+#define AUDIO_SR 16000
 #define RECV_PORT 8888
 
 const char* ssid = "ChinaNet-VhWH";
@@ -29,6 +29,7 @@ typedef struct {
 } audio_chunk_t;
 
 QueueHandle_t playQueue = NULL;
+
 void i2s_init() {
     i2s_config_t rx_cfg = {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
@@ -69,9 +70,7 @@ void i2s_init() {
     };
     i2s_driver_install(I2S_NUM_1, &tx_cfg, 0, NULL);
     i2s_set_pin(I2S_NUM_1, &tx_pin);
-    i2s_zero_dma_buffer(I2S_NUM_1);
-}
-void task_record(void *param) {
+}void task_record(void *param) {
     const int chunk_size = 512;
     int32_t raw_buf[chunk_size];
     int16_t pcm_buf[chunk_size];
@@ -94,6 +93,7 @@ void task_record(void *param) {
         }
     }
 }
+
 void task_udp_recv(void *param) {
     uint8_t temp_buf[2048];
     audio_chunk_t chunk;
@@ -103,12 +103,7 @@ void task_udp_recv(void *param) {
         if (packetSize > 0) {
             int len = udp.read(temp_buf, sizeof(temp_buf));
             if (len > 0) {
-                int offset = 0;
-                if (len >= 44 && temp_buf[0] == 'R' && temp_buf[1] == 'I' && temp_buf[2] == 'F' && temp_buf[3] == 'F') {
-                    offset = 44;
-                }
-                
-                int payload_len = len - offset;
+                int payload_len = len;
                 int sent = 0;
                 
                 while (sent < payload_len) {
@@ -116,33 +111,32 @@ void task_udp_recv(void *param) {
                     if (cpy_len > MAX_CHUNK_SIZE) cpy_len = MAX_CHUNK_SIZE;
                     
                     chunk.len = cpy_len;
-                    memcpy(chunk.data, temp_buf + offset + sent, cpy_len);
+                    memcpy(chunk.data, temp_buf + sent, cpy_len);
                     
-                    if (xQueueSend(playQueue, &chunk, 0) != pdPASS) {
-                        audio_chunk_t discard;
-                        xQueueReceive(playQueue, &discard, 0);
-                        xQueueSend(playQueue, &chunk, 0);
-                    }
+                    xQueueSend(playQueue, &chunk, 0);
+                    
                     sent += cpy_len;
                 }
             }
         }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
-}
-void task_play(void *param) {
+}void task_play(void *param) {
     audio_chunk_t chunk;
     size_t bytes_written;
+    int16_t silence[512] = {0};
     
     while (true) {
-        if (xQueueReceive(playQueue, &chunk, portMAX_DELAY) == pdPASS) {
+        if (xQueueReceive(playQueue, &chunk, pdMS_TO_TICKS(10)) == pdPASS) {
             i2s_write(I2S_NUM_1, chunk.data, chunk.len, &bytes_written, portMAX_DELAY);
+        } else {
+            i2s_write(I2S_NUM_1, silence, sizeof(silence), &bytes_written, portMAX_DELAY);
         }
     }
 }
+
 void setup() {
     Serial.begin(115200);
-    Serial.printf("PSRAM size: %d bytes\n", ESP.getPsramSize());
     
     pinMode(LED_PIN, OUTPUT);
     digitalWrite(LED_PIN, LOW);
@@ -171,12 +165,13 @@ void setup() {
     i2s_init();
     udp.begin(RECV_PORT);
     
-    playQueue = xQueueCreate(200, sizeof(audio_chunk_t));
+    playQueue = xQueueCreate(20, sizeof(audio_chunk_t));
     
-    xTaskCreatePinnedToCore(task_record, "Record", 8192, NULL, 5, NULL, 0);
-    xTaskCreatePinnedToCore(task_udp_recv, "UdpRecv", 8192, NULL, 4, NULL, 1);
+    xTaskCreatePinnedToCore(task_record, "Record", 8192, NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(task_udp_recv, "UdpRecv", 8192, NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(task_play, "Play", 8192, NULL, 6, NULL, 1);
 }
+
 void loop() {
     vTaskDelay(1000 / portTICK_PERIOD_MS);
 }
