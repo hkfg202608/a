@@ -5,7 +5,7 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 
-#define LED_PIN 13 
+#define LED_PIN 13
 #define MIC_BCLK 4
 #define MIC_WS   5
 #define MIC_DIN  6
@@ -18,7 +18,7 @@
 
 const char* ssid = "ChinaNet-VhWH";
 const char* pass = "aewekuzr";
-IPAddress serverIP(192, 168, 1, 255); 
+IPAddress serverIP(192, 168, 1, 100);
 
 WiFiUDP udp;
 
@@ -29,7 +29,6 @@ typedef struct {
 } audio_chunk_t;
 
 QueueHandle_t playQueue = NULL;
-
 void i2s_init() {
     i2s_config_t rx_cfg = {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
@@ -83,7 +82,7 @@ void task_record(void *param) {
             if (bytes_read > 0) {
                 int samples = bytes_read / 4;
                 for (int i = 0; i < samples; i++) {
-                    int32_t val = raw_buf[i] >> 11; 
+                    int32_t val = raw_buf[i] >> 11;
                     if (val > 32767) val = 32767;
                     if (val < -32768) val = -32768;
                     pcm_buf[i] = (int16_t)val;
@@ -95,7 +94,6 @@ void task_record(void *param) {
         }
     }
 }
-
 void task_udp_recv(void *param) {
     uint8_t temp_buf[2048];
     audio_chunk_t chunk;
@@ -107,7 +105,7 @@ void task_udp_recv(void *param) {
             if (len > 0) {
                 int offset = 0;
                 if (len >= 44 && temp_buf[0] == 'R' && temp_buf[1] == 'I' && temp_buf[2] == 'F' && temp_buf[3] == 'F') {
-                    offset = 44; 
+                    offset = 44;
                 }
                 
                 int payload_len = len - offset;
@@ -142,24 +140,22 @@ void task_play(void *param) {
         }
     }
 }
-
 void setup() {
-    disableCore0WDT();
-disableCore1WDT();
     Serial.begin(115200);
+    Serial.printf("PSRAM size: %d bytes\n", ESP.getPsramSize());
     
     pinMode(LED_PIN, OUTPUT);
-    digitalWrite(LED_PIN, LOW); 
+    digitalWrite(LED_PIN, LOW);
 
-    WiFi.setSleep(false); 
-    WiFi.setTxPower(WIFI_POWER_19_5dBm); 
-    WiFi.mode(WIFI_STA); 
+    WiFi.setSleep(false);
+    WiFi.setTxPower(WIFI_POWER_15dBm);
+    WiFi.mode(WIFI_STA);
     
     WiFi.begin(ssid, pass);
     
     int retry_count = 0;
-    while (WiFi.status() != WL_CONNECTED && retry_count < 75) { 
-        digitalWrite(LED_PIN, HIGH); 
+    while (WiFi.status() != WL_CONNECTED && retry_count < 75) {
+        digitalWrite(LED_PIN, HIGH);
         delay(200);
         digitalWrite(LED_PIN, LOW);
         delay(200);
@@ -167,9 +163,9 @@ disableCore1WDT();
     }
     
     if (WiFi.status() == WL_CONNECTED) {
-        digitalWrite(LED_PIN, HIGH); 
+        digitalWrite(LED_PIN, HIGH);
     } else {
-        digitalWrite(LED_PIN, LOW); 
+        digitalWrite(LED_PIN, LOW);
     }
     
     i2s_init();
@@ -177,11 +173,10 @@ disableCore1WDT();
     
     playQueue = xQueueCreate(200, sizeof(audio_chunk_t));
     
-    xTaskCreatePinnedToCore(task_record, "Record", 4096, NULL, 5, NULL, 0);
-    xTaskCreatePinnedToCore(task_udp_recv, "UdpRecv", 4096, NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(task_play, "Play", 4096, NULL, 6, NULL, 1);
+    xTaskCreatePinnedToCore(task_record, "Record", 8192, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(task_udp_recv, "UdpRecv", 8192, NULL, 4, NULL, 1);
+    xTaskCreatePinnedToCore(task_play, "Play", 8192, NULL, 6, NULL, 1);
 }
-
 void loop() {
     vTaskDelay(1000 / portTICK_PERIOD_MS);
 }
