@@ -13,7 +13,7 @@ void setup() {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
         .sample_rate = AUDIO_SR,
         .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
-        .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+        .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT, // 改为双声道
         .communication_format = I2S_COMM_FORMAT_I2S,
         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
         .dma_buf_count = 8,
@@ -36,9 +36,12 @@ void loop() {
     int16_t pcm_buf[512];
     size_t bytes_written;
     
-    for (int i = 0; i < 512; i++) {
+    for (int i = 0; i < 512; i += 2) {
         static float phase = 0.0;
-        pcm_buf[i] = (int16_t)(sin(phase) * 15000); 
+        int16_t val = (int16_t)(sin(phase) * 15000); 
+        
+        pcm_buf[i] = val;     // 左声道
+        pcm_buf[i+1] = val;   // 右声道
         
         phase += 2.0 * PI * 1000.0 / AUDIO_SR;
         if (phase >= 2.0 * PI) {
