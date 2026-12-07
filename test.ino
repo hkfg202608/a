@@ -13,7 +13,7 @@
 #define SPK_DOUT 17
 #define AUDIO_SR 16000
 #define RECV_PORT 8888
-const char* ssid = "ChinaNet-VhwH";
+const char* ssid = "ChinaNet-VhWH";
 const char* pass = "aewkuzr";
 IPAddress serverIP(192, 168, 1, 2);
 WiFiUDP udp;
