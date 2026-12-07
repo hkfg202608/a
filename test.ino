@@ -31,7 +31,7 @@ const uint16_t UDP_PORT = 8888;
 const uint8_t UDP_HEAD = 0x00;
 const TickType_t PLAY_COOL_TICKS = pdMS_TO_TICKS(1200);
 
-WiFiUdp udp;
+WiFiUDP udp;
 QueueHandle_t play_queue;
 volatile bool is_playing = false;
 volatile TickType_t play_refresh_tick = 0;
