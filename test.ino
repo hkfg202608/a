@@ -4,74 +4,32 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
-
 #define LED_PIN 13
 #define MIC_BCLK 4
 #define MIC_WS 5
 #define MIC_DIN 6
-
 #define SPK_BCLK 15
 #define SPK_WS 16
 #define SPK_DOUT 17
-
 #define AUDIO_SR 16000
 #define RECV_PORT 8888
-
 const char* ssid = "ChinaNet-VhwH";
 const char* pass = "aewkuzr";
 IPAddress serverIP(192, 168, 1, 2);
-
 WiFiUDP udp;
-
 #define MAX_CHUNK_SIZE 1024
-typedef struct {
-  uint16_t len;
-  uint8_t data[MAX_CHUNK_SIZE];
-} audio_chunk_t;
-
+typedef struct {uint16_t len;uint8_t data[MAX_CHUNK_SIZE];} audio_chunk_t;
 QueueHandle_t playQueue = NULL;
-// ============ 新增控制标记 ============
-volatile bool is_playing = false;
-volatile uint32_t play_end_tick = 0;
-const uint32_t COOL_TICK = pdMS_TO_TICKS(600); // 冷却600ms，混响大就改成800
+volatile uint32_t play_refresh_tick = 0;
+const uint32_t PLAY_VALID_MS = 150;
+const uint32_t COOL_TICK = pdMS_TO_TICKS(600);
 void i2s_init() {
-  i2s_config_t rx_cfg = {
-    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
-    .sample_rate = AUDIO_SR,
-    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
-    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
-    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = 8,
-    .dma_buf_len = 256,
-    .use_apll = false
-  };
-  i2s_pin_config_t rx_pin = {
-    .bck_io_num = MIC_BCLK,
-    .ws_io_num = MIC_WS,
-    .data_out_num = I2S_PIN_NO_CHANGE,
-    .data_in_num = MIC_DIN
-  };
+  i2s_config_t rx_cfg = {.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),.sample_rate = AUDIO_SR,.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,.communication_format = I2S_COMM_FORMAT_STAND_I2S,.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,.dma_buf_count = 8,.dma_buf_len = 256,.use_apll = false};
+  i2s_pin_config_t rx_pin = {.bck_io_num = MIC_BCLK,.ws_io_num = MIC_WS,.data_out_num = I2S_PIN_NO_CHANGE,.data_in_num = MIC_DIN};
   i2s_driver_install(I2S_NUM_0, &rx_cfg, 0, NULL);
   i2s_set_pin(I2S_NUM_0, &rx_pin);
-
-  i2s_config_t tx_cfg = {
-    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
-    .sample_rate = AUDIO_SR,
-    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
-    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
-    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = 8,
-    .dma_buf_len = 512,
-    .use_apll = false
-  };
-  i2s_pin_config_t tx_pin = {
-    .bck_io_num = SPK_BCLK,
-    .ws_io_num = SPK_WS,
-    .data_out_num = SPK_DOUT,
-    .data_in_num = I2S_PIN_NO_CHANGE
-  };
+  i2s_config_t tx_cfg = {.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),.sample_rate = AUDIO_SR,.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,.communication_format = I2S_COMM_FORMAT_STAND_I2S,.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,.dma_buf_count = 8,.dma_buf_len = 512,.use_apll = false};
+  i2s_pin_config_t tx_pin = {.bck_io_num = SPK_BCLK,.ws_io_num = SPK_WS,.data_out_num = SPK_DOUT,.data_in_num = I2S_PIN_NO_CHANGE};
   i2s_driver_install(I2S_NUM_1, &tx_cfg, 0, NULL);
   i2s_set_pin(I2S_NUM_1, &tx_pin);
 }
@@ -80,14 +38,13 @@ void task_record(void *param) {
   int32_t raw_buf[chunk_size];
   int16_t pcm_buf[chunk_size];
   size_t bytes_read;
-
   while (true) {
-    // 判断：正在播放 OR 冷却时间还没结束 → 停止拾音发包
-    if(is_playing || (xTaskGetTickCount() - play_end_tick < COOL_TICK)){
+    uint32_t now = xTaskGetTickCount();
+    bool in_play = (now - play_refresh_tick) < pdMS_TO_TICKS(PLAY_VALID_MS);
+    if(in_play || (now - play_refresh_tick < pdMS_TO_TICKS(PLAY_VALID_MS)+COOL_TICK)){
       vTaskDelay(pdMS_TO_TICKS(2));
       continue;
     }
-
     i2s_read(I2S_NUM_0, raw_buf, sizeof(raw_buf), &bytes_read, portMAX_DELAY);
     if (bytes_read > 0) {
       int samples = bytes_read / 4;
@@ -97,7 +54,9 @@ void task_record(void *param) {
         if (val < -32768) val = -32768;
         pcm_buf[i] = (int16_t)val;
       }
+      uint8_t header = 0x00;
       udp.beginPacket(serverIP, RECV_PORT);
+      udp.write(&header, 1);
       udp.write((uint8_t*)pcm_buf, samples * 2);
       udp.endPacket();
     }
@@ -130,24 +89,29 @@ void task_play(void *param) {
   audio_chunk_t chunk;
   size_t bytes_written;
   int16_t silence[512] = {0};
+  static bool cleared = true;
   while (true) {
     if (xQueueReceive(playQueue, &chunk, pdMS_TO_TICKS(10))) {
-      is_playing = true;
-      i2s_zero_dma_buffer(I2S_NUM_0); // 清空麦克风残留回声缓存！重点
+      play_refresh_tick = xTaskGetTickCount();
+      cleared = false;
       i2s_write(I2S_NUM_1, chunk.data, chunk.len, &bytes_written, portMAX_DELAY);
     } else {
       i2s_write(I2S_NUM_1, silence, sizeof(silence), &bytes_written, portMAX_DELAY);
-      is_playing = false;
-      play_end_tick = xTaskGetTickCount(); // 记录播放结束时刻，启动冷却计时
+    }
+    uint32_t now = xTaskGetTickCount();
+    uint32_t cool_end_tick = pdMS_TO_TICKS(PLAY_VALID_MS)+COOL_TICK;
+    if( !cleared && ((now - play_refresh_tick) >= cool_end_tick) ){
+      i2s_zero_dma_buffer(I2S_NUM_0);
+      cleared = true;
     }
   }
 }
 void setup() {
   disableCore0WDT();
   disableCore1WDT();
+  disableCore1WDT();
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
-
   WiFi.setSleep(false);
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, pass);
@@ -159,16 +123,10 @@ void setup() {
     delay(200);
     retry_count++;
   }
-  if (WiFi.status() == WL_CONNECTED) {
-    digitalWrite(LED_PIN, HIGH);
-  } else {
-    digitalWrite(LED_PIN, LOW);
-  }
-
+  if (WiFi.status() == WL_CONNECTED) {digitalWrite(LED_PIN, HIGH);} else {digitalWrite(LED_PIN, LOW);}
   i2s_init();
   udp.begin(RECV_PORT);
   playQueue = xQueueCreate(20, sizeof(audio_chunk_t));
-
   xTaskCreatePinnedToCore(task_record, "Record", 8192, NULL, 4, NULL, 0);
   xTaskCreatePinnedToCore(task_udp_recv, "UdpRecv", 8192, NULL, 4, NULL, 0);
   xTaskCreatePinnedToCore(task_play, "Play", 8192, NULL, 4, NULL, 1);
