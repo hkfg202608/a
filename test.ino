@@ -16,7 +16,7 @@
 
 const char* ssid     = "ChinaNet-VhWH";
 const char* password = "aewekuzr";
-IPAddress termux_ip(192,168,1,100);
+IPAddress termux_ip(192,168,1,2);
 const uint16_t UDP_PORT = 8888;
 
 #define SAMPLE_RATE     16000
