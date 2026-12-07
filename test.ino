@@ -29,7 +29,6 @@ typedef struct {
 } audio_chunk_t;
 
 QueueHandle_t playQueue = NULL;
-
 void i2s_init() {
     i2s_config_t rx_cfg = {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
@@ -70,7 +69,9 @@ void i2s_init() {
     };
     i2s_driver_install(I2S_NUM_1, &tx_cfg, 0, NULL);
     i2s_set_pin(I2S_NUM_1, &tx_pin);
-}void task_record(void *param) {
+}
+
+void task_record(void *param) {
     const int chunk_size = 512;
     int32_t raw_buf[chunk_size];
     int16_t pcm_buf[chunk_size];
@@ -86,14 +87,16 @@ void i2s_init() {
                     if (val < -32768) val = -32768;
                     pcm_buf[i] = (int16_t)val;
                 }
+                // 包头0x00：代表音频PCM数据包
+                uint8_t header = 0x00;
                 udp.beginPacket(serverIP, RECV_PORT);
+                udp.write(&header, 1);
                 udp.write((uint8_t*)pcm_buf, samples * 2);
                 udp.endPacket();
             }
         }
     }
 }
-
 void task_udp_recv(void *param) {
     uint8_t temp_buf[2048];
     audio_chunk_t chunk;
@@ -102,16 +105,20 @@ void task_udp_recv(void *param) {
         int packetSize = udp.parsePacket();
         if (packetSize > 0) {
             int len = udp.read(temp_buf, sizeof(temp_buf));
-            if (len > 0) {
-                int payload_len = len;
+            if (len <= 0) continue;
+            uint8_t cmd = temp_buf[0];
+            uint8_t* payload = temp_buf + 1;
+            int payload_len = len - 1;
+
+            if(cmd == 0x00){
+                // TTS音频包，送入播放队列
                 int sent = 0;
-                
                 while (sent < payload_len) {
                     int cpy_len = payload_len - sent;
                     if (cpy_len > MAX_CHUNK_SIZE) cpy_len = MAX_CHUNK_SIZE;
                     
                     chunk.len = cpy_len;
-                    memcpy(chunk.data, temp_buf + sent, cpy_len);
+                    memcpy(chunk.data, payload + sent, cpy_len);
                     
                     xQueueSend(playQueue, &chunk, 0);
                     
@@ -121,7 +128,9 @@ void task_udp_recv(void *param) {
         }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
-}void task_play(void *param) {
+}
+
+void task_play(void *param) {
     audio_chunk_t chunk;
     size_t bytes_written;
     int16_t silence[512] = {0};
@@ -140,7 +149,7 @@ void setup() {
     disableCore1WDT();
     
     pinMode(LED_PIN, OUTPUT);
-    digitalWrite(LED_PIN, LOW);
+    digitalWrite(LED_PIN, HIGH); // LED上电一直常亮
 
     WiFi.setSleep(false);
     WiFi.mode(WIFI_STA);
@@ -150,15 +159,9 @@ void setup() {
     while (WiFi.status() != WL_CONNECTED && retry_count < 75) {
         digitalWrite(LED_PIN, HIGH);
         delay(200);
-        digitalWrite(LED_PIN, LOW);
+        digitalWrite(LED_PIN, HIGH);
         delay(200);
         retry_count++;
-    }
-    
-    if (WiFi.status() == WL_CONNECTED) {
-        digitalWrite(LED_PIN, HIGH); 
-    } else {
-        digitalWrite(LED_PIN, LOW); 
     }
     
     i2s_init();
@@ -168,9 +171,9 @@ void setup() {
     
     xTaskCreatePinnedToCore(task_record, "Record", 8192, NULL, 5, NULL, 1);
     xTaskCreatePinnedToCore(task_udp_recv, "UdpRecv", 8192, NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(task_play, "Play", 8192, NULL, 6, NULL, 1);
+    xTaskCreatePinnedToCore(task_play, "Play", 8192, NULL, 3, NULL, 0);
 }
 
 void loop() {
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
+    vTaskDelay(pdMS_TO_TICKS(1000));
 }
