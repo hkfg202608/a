@@ -15,7 +15,7 @@
 #define LED_PIN      13
 
 const char* ssid     = "ChinaNet-VhWH";
-const char* password = "awekuzr";
+const char* password = "aewekuzr";
 IPAddress termux_ip(192,168,1,100);
 const uint16_t UDP_PORT = 8888;
 
