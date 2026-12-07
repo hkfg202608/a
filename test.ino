@@ -15,7 +15,7 @@
 #define LED_PIN      13
 
 const char* ssid     = "ChinaNet-VhWH";
-const char* password = "aewekuzr";
+const char* password = "awekuzr";
 IPAddress termux_ip(192,168,1,100);
 const uint16_t UDP_PORT = 8888;
 
@@ -30,7 +30,9 @@ const uint16_t UDP_PORT = 8888;
 
 const uint8_t UDP_HEAD = 0x00;
 const TickType_t PLAY_COOL_TICKS = pdMS_TO_TICKS(1200);
+
 WiFiUdp udp;
+QueueHandle_t play_queue;
 volatile bool is_playing = false;
 volatile TickType_t play_refresh_tick = 0;
 static bool dma_cleared = true;
@@ -41,7 +43,6 @@ size_t mic_buf_ptr = 0;
 TaskHandle_t task_record_handle = NULL;
 TaskHandle_t task_udp_recv_handle = NULL;
 TaskHandle_t task_play_handle = NULL;
-QueueHandle_t play_queue;
 
 i2s_config_t i2s_mic_cfg = {
   .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
@@ -84,6 +85,7 @@ i2s_pin_config_t i2s_spk_pins = {
   .data_out_num = I2S_SPK_DOUT,
   .data_in_num = I2S_PIN_NO_CHANGE
 };
+
 void wifi_connect()
 {
   pinMode(LED_PIN, OUTPUT);
@@ -106,7 +108,6 @@ void wifi_connect()
     digitalWrite(LED_PIN, LOW);
   }
 }
-
 void refresh_play_flag()
 {
   play_refresh_tick = xTaskGetTickCount();
@@ -125,6 +126,7 @@ bool check_cool_ok()
   }
   return false;
 }
+
 void task_record(void *arg)
 {
   i2s_driver_install(I2S_MIC_NUM, &i2s_mic_cfg, 0, NULL);
@@ -166,22 +168,24 @@ void task_record(void *arg)
     }
   }
 }
+
 void task_udp_recv(void *arg)
 {
   uint8_t rx_buf[1460];
+  size_t rx_len;
   for(;;)
   {
     int pkt_len = udp.parsePacket();
     if(pkt_len > 0)
     {
-      udp.read(rx_buf, pkt_len);
+      rx_len = udp.read(rx_buf, pkt_len);
       refresh_play_flag();
+      xQueueSend(play_queue, &rx_len, 0);
       xQueueSend(play_queue, rx_buf, 0);
     }
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
-
 void task_play(void *arg)
 {
   i2s_driver_install(I2S_SPK_NUM, &i2s_spk_cfg, 0, NULL);
@@ -190,17 +194,18 @@ void task_play(void *arg)
   vTaskDelay(pdMS_TO_TICKS(200));
 
   uint8_t pkt_buf[1460];
-  size_t written;
+  size_t pkt_len, written;
   for(;;)
   {
-    if(xQueueReceive(play_queue, pkt_buf, portMAX_DELAY) == pdTRUE)
+    if(xQueueReceive(play_queue, &pkt_len, portMAX_DELAY) == pdTRUE)
     {
-      size_t len = pkt_len;
-      i2s_write(I2S_SPK_NUM, pkt_buf, len, &written, portMAX_DELAY);
+      xQueueReceive(play_queue, pkt_buf, portMAX_DELAY);
+      i2s_write(I2S_SPK_NUM, pkt_buf, pkt_len, &written, portMAX_DELAY);
       refresh_play_flag();
     }
   }
 }
+
 void setup()
 {
   Serial.begin(115200);
@@ -218,74 +223,3 @@ void loop()
 {
   vTaskDelay(pdMS_TO_TICKS(1000));
 }
-import socket
-import numpy as np
-import subprocess
-import io
-import wave
-
-UDP_IP = "0.0.0.0"
-UDP_PORT = 8888
-SAMPLE_RATE = 16000
-CHANNELS = 1
-BITS = 16
-RMS_THRESHOLD = 350
-RECORD_SEC = 3
-
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind((UDP_IP, UDP_PORT))
-
-audio_buffer = bytearray()
-target_bytes = SAMPLE_RATE * CHANNELS * (BITS//8) * RECORD_SEC
-
-def calc_rms(pcm_data: bytes) -> float:
-    arr = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32)
-    rms = np.sqrt(np.mean(np.square(arr)))
-    return rms
-
-def run_whisper(pcm_bytes: bytes):
-    wav_buf = io.BytesIO()
-    wf = wave.open(wav_buf, 'wb')
-    wf.setnchannels(CHANNELS)
-    wf.setsampwidth(BITS//8)
-    wf.setframerate(SAMPLE_RATE)
-    wf.writeframes(pcm_bytes)
-    wf.close()
-    wav_buf.seek(0)
-
-    cmd = [
-        "./main",
-        "-m", "./ggml-tiny.bin",
-        "-l", "zh",
-        "--no_speech_threshold", "0.7",
-        "--no-timestamps",
-        "--condition_on_previous_text", "false",
-        "-f", "-"
-    ]
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    out, _ = p.communicate(input=wav_buf.read())
-    text = out.decode("utf-8").strip()
-    return text
-
-def tts_send(reply_text: str):
-    pass
-
-while True:
-    data, addr = sock.recvfrom(1500)
-    if len(data) < 1:
-        continue
-    if data[0] == 0x00:
-        payload = data[1:]
-        audio_buffer.extend(payload)
-
-    if len(audio_buffer) >= target_bytes:
-        chunk = bytes(audio_buffer[:target_bytes])
-        audio_buffer = audio_buffer[target_bytes:]
-
-        rms_val = calc_rms(chunk)
-        if rms_val < RMS_THRESHOLD:
-            continue
-
-        res_text = run_whisper(chunk)
-        if res_text and len(res_text) > 1:
-            tts_send(res_text)
