@@ -5,8 +5,12 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <U8g2_for_Adafruit_GFX.h>
 
-/* ---------------- 引脚 ---------------- */
+/* ---------- 引脚 ---------- */
 #define I2S_MIC_BCLK 4
 #define I2S_MIC_WS   5
 #define I2S_MIC_DIN  6
@@ -15,25 +19,34 @@
 #define I2S_SPK_DOUT 17
 #define LED_PIN      13
 
-/* ---------------- 网络 ---------------- */
+/* ---------- 屏幕引脚 ---------- */
+#define TFT_CS    8
+#define TFT_RST   10
+#define TFT_DC    9
+#define TFT_MOSI  11
+#define TFT_SCLK  12
+
+/* ---------- 网络 ---------- */
 const char* ssid     = "ChinaNet-VhWH";
 const char* password = "aewekuzr";
 IPAddress   termux_ip(192, 168, 1, 2);
 const uint16_t UDP_PORT = 8888;
 
-/* ---------------- 音频参数 ---------------- */
+/* ---------- 音频参数 ---------- */
 #define SAMPLE_RATE     16000
 #define I2S_MIC_NUM     I2S_NUM_0
 #define I2S_SPK_NUM     I2S_NUM_1
 #define UDP_HEAD        0x00
+#define UDP_STATUS      0x01
+#define UDP_TEXT        0x02
 
-#define MIC_CHUNK       256      // 每次 i2s_read 采样数 = 16ms
-#define MIC_SHIFT       11       // 32bit帧->16bit。11≈+30dB(响但易削波)，16≈单位增益
-#define PLAY_QUEUE_LEN  6        // 6 × 32ms ≈ 200ms 抖动缓冲（原20包=640ms，太迟）
-#define PLAY_IDLE_MS    300      // 多久收不到包认为对端说完、恢复录音
-#define PKT_MAX         1024     // 单包最大负载
+#define MIC_CHUNK       256
+#define MIC_SHIFT       11
+#define PLAY_QUEUE_LEN  6
+#define PLAY_IDLE_MS    300
+#define PKT_MAX         1024
 
-/* ---------------- I2S 配置 ---------------- */
+/* ---------- I2S 配置 ---------- */
 i2s_config_t i2s_mic_cfg = {
     .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
     .sample_rate = SAMPLE_RATE,
@@ -49,8 +62,10 @@ i2s_config_t i2s_mic_cfg = {
 };
 
 i2s_pin_config_t i2s_mic_pins = {
-    .bck_io_num = I2S_MIC_BCLK, .ws_io_num = I2S_MIC_WS,
-    .data_out_num = I2S_PIN_NO_CHANGE, .data_in_num = I2S_MIC_DIN
+    .bck_io_num = I2S_MIC_BCLK,
+    .ws_io_num = I2S_MIC_WS,
+    .data_out_num = I2S_PIN_NO_CHANGE,
+    .data_in_num = I2S_MIC_DIN
 };
 
 i2s_config_t i2s_spk_cfg = {
@@ -63,33 +78,41 @@ i2s_config_t i2s_spk_cfg = {
     .dma_buf_count = 8,
     .dma_buf_len = 256,
     .use_apll = false,
-    .tx_desc_auto_clear = true,      // 欠载输出0，不会重复旧数据爆音
+    .tx_desc_auto_clear = true,
     .fixed_mclk = 0
 };
 
 i2s_pin_config_t i2s_spk_pins = {
-    .bck_io_num = I2S_SPK_BCLK, .ws_io_num = I2S_SPK_WS,
-    .data_out_num = I2S_SPK_DOUT, .data_in_num = I2S_PIN_NO_CHANGE
+    .bck_io_num = I2S_SPK_BCLK,
+    .ws_io_num = I2S_SPK_WS,
+    .data_out_num = I2S_SPK_DOUT,
+    .data_in_num = I2S_PIN_NO_CHANGE
 };
 
-/* ---------------- 全局对象 ---------------- */
+/* ---------- 全局对象 ---------- */
 typedef struct {
     uint16_t len;
     uint8_t  data[PKT_MAX];
 } audio_packet_t;
 
 WiFiUDP           udp;
-SemaphoreHandle_t udp_mutex     = NULL;   // 保护 udp 对象（跨任务/跨核）
+SemaphoreHandle_t udp_mutex     = NULL;
 SemaphoreHandle_t playing_mutex = NULL;
+SemaphoreHandle_t screen_mutex  = NULL;
 QueueHandle_t     play_queue    = NULL;
 bool              is_playing    = false;
 
 uint8_t tx_buf[1 + MIC_CHUNK * 2];
 int16_t mic_buf[MIC_CHUNK];
 int     mic_buf_ptr = 0;
-/* ================= UDP 线程安全封装 ================= */
-static int udp_receive(uint8_t* buf, size_t maxlen)
-{
+
+Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
+U8G2_FOR_ADAFRUIT_GFX u8g2;
+String screen_status = "待机中";
+String screen_text   = "";
+bool   screen_update = true;
+/* ---------- UDP 线程安全封装 ---------- */
+static int udp_receive(uint8_t* buf, size_t maxlen) {
     int len = 0;
     if (xSemaphoreTake(udp_mutex, pdMS_TO_TICKS(50)) != pdTRUE) return 0;
     if (udp.parsePacket() > 0) {
@@ -100,8 +123,7 @@ static int udp_receive(uint8_t* buf, size_t maxlen)
     return len;
 }
 
-static bool udp_send(const uint8_t* buf, size_t len)
-{
+static bool udp_send(const uint8_t* buf, size_t len) {
     bool ok = false;
     if (xSemaphoreTake(udp_mutex, pdMS_TO_TICKS(50)) != pdTRUE) return false;
     if (udp.beginPacket(termux_ip, UDP_PORT) == 1) {
@@ -112,8 +134,7 @@ static bool udp_send(const uint8_t* buf, size_t len)
     return ok;
 }
 
-static bool check_is_playing()
-{
+static bool check_is_playing() {
     bool p;
     xSemaphoreTake(playing_mutex, portMAX_DELAY);
     p = is_playing;
@@ -121,16 +142,14 @@ static bool check_is_playing()
     return p;
 }
 
-static void set_playing(bool v)
-{
+static void set_playing(bool v) {
     xSemaphoreTake(playing_mutex, portMAX_DELAY);
     is_playing = v;
     xSemaphoreGive(playing_mutex);
 }
 
-/* ================= WiFi ================= */
-static void wifi_bind_udp()
-{
+/* ---------- WiFi ---------- */
+static void wifi_bind_udp() {
     if (xSemaphoreTake(udp_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
         udp.stop();
         udp.begin(UDP_PORT);
@@ -138,8 +157,7 @@ static void wifi_bind_udp()
     }
 }
 
-void wifi_connect(uint32_t timeout_ms)
-{
+void wifi_connect(uint32_t timeout_ms) {
     WiFi.disconnect(true);
     delay(100);
     WiFi.begin(ssid, password);
@@ -151,8 +169,7 @@ void wifi_connect(uint32_t timeout_ms)
     }
 }
 
-void wifi_ensure()
-{
+void wifi_ensure() {
     if (WiFi.status() == WL_CONNECTED) {
         digitalWrite(LED_PIN, HIGH);
         return;
@@ -161,26 +178,68 @@ void wifi_ensure()
     Serial.println("[WiFi] 断开，重连中...");
     wifi_connect(10000);
     if (WiFi.status() == WL_CONNECTED) {
-        wifi_bind_udp();                       // 重连后必须重新 bind
+        wifi_bind_udp();
         digitalWrite(LED_PIN, HIGH);
         Serial.printf("[WiFi] 已连接 IP=%s\n", WiFi.localIP().toString().c_str());
     }
 }
 
-/* ================= 录音 -> UDP ================= */
-void task_record(void* arg)
-{
+/* ---------- 屏幕任务 ---------- */
+void task_screen(void* arg) {
+    tft.initR(INITR_BLACKTAB);
+    tft.setRotation(1);
+    tft.fillScreen(ST77XX_BLACK);
+    u8g2.begin(tft);
+    u8g2.setFont(u8g2_font_wqy12_t_gb2312b);
+
+    for (;;) {
+        String st, tx;
+        bool need = false;
+
+        xSemaphoreTake(screen_mutex, portMAX_DELAY);
+        if (screen_update) {
+            st = screen_status;
+            tx = screen_text;
+            screen_update = false;
+            need = true;
+        }
+        xSemaphoreGive(screen_mutex);
+
+        if (need) {
+            tft.fillScreen(ST77XX_BLACK);
+            u8g2.setForegroundColor(ST77XX_YELLOW);
+            int w = u8g2.getUTF8Width(st.c_str());
+            u8g2.setCursor((160 - w) / 2, 28);
+            u8g2.print(st);
+
+            u8g2.setForegroundColor(ST77XX_WHITE);
+            int y = 52;
+            int start = 0;
+            while (start < (int)tx.length() && y < 125) {
+                int nl = tx.indexOf('\n', start);
+                String line = (nl < 0) ? tx.substring(start) : tx.substring(start, nl);
+                u8g2.setCursor(4, y);
+                u8g2.print(line);
+                y += 15;
+                if (nl < 0) break;
+                start = nl + 1;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+/* ---------- 录音 -> UDP ---------- */
+void task_record(void* arg) {
     int32_t raw[MIC_CHUNK];
     size_t  bytes_read = 0;
 
     for (;;) {
-        if (i2s_read(I2S_MIC_NUM, raw, sizeof(raw), &bytes_read,
-                     pdMS_TO_TICKS(100)) != ESP_OK || bytes_read == 0) {
+        if (i2s_read(I2S_MIC_NUM, raw, sizeof(raw), &bytes_read, pdMS_TO_TICKS(100)) != ESP_OK || bytes_read == 0) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
 
-        /* 半双工：播放期间丢弃麦克风（防止回声），但每次 DMA 只判断一次 */
         if (check_is_playing()) {
             mic_buf_ptr = 0;
             continue;
@@ -203,56 +262,67 @@ void task_record(void* arg)
         }
     }
 }
-/* ================= UDP -> 播放队列 ================= */
-void task_udp_recv(void* arg)
-{
-    static uint8_t rx_buf[PKT_MAX];    // 放静态区，省任务栈
+/* ---------- UDP -> 播放队列 / 屏幕 ---------- */
+void task_udp_recv(void* arg) {
+    static uint8_t rx_buf[PKT_MAX];
+    static char    tmp_str[PKT_MAX + 1];
     audio_packet_t pkt;
 
     for (;;) {
-        for (int n = 0; n < 4; ++n) {      // 一次最多取4包，防止洪泛饿死别的任务
+        for (int n = 0; n < 4; ++n) {
             int len = udp_receive(rx_buf, sizeof(rx_buf));
             if (len <= 0) break;
-            if (len < 2 || rx_buf[0] != UDP_HEAD) continue;
 
+            uint8_t cmd = rx_buf[0];
             int payload = len - 1;
             if (payload > PKT_MAX) payload = PKT_MAX;
-            pkt.len = (uint16_t)payload;
-            memcpy(pkt.data, &rx_buf[1], payload);
 
-            /* 先确认入队成功再静音麦克风，避免队列满时误静音 */
-            if (xQueueSend(play_queue, &pkt, 0) == pdTRUE)
-                set_playing(true);
+            if (cmd == UDP_HEAD) {
+                pkt.len = (uint16_t)payload;
+                memcpy(pkt.data, &rx_buf[1], payload);
+                if (xQueueSend(play_queue, &pkt, 0) == pdTRUE)
+                    set_playing(true);
+            } else if (cmd == UDP_STATUS || cmd == UDP_TEXT) {
+                memcpy(tmp_str, &rx_buf[1], payload);
+                tmp_str[payload] = '\0';
+
+                xSemaphoreTake(screen_mutex, portMAX_DELAY);
+                if (cmd == UDP_STATUS)
+                    screen_status = String(tmp_str);
+                else
+                    screen_text = String(tmp_str);
+                screen_update = true;
+                xSemaphoreGive(screen_mutex);
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(2));
     }
 }
 
-/* ================= 播放 ================= */
-void task_play(void* arg)
-{
+/* ---------- 播放任务 ---------- */
+void task_play(void* arg) {
     audio_packet_t pkt;
     size_t written = 0;
     TickType_t last_rx = xTaskGetTickCount();
+    int16_t silence[256] = {0};
 
     for (;;) {
         if (xQueueReceive(play_queue, &pkt, pdMS_TO_TICKS(20)) == pdPASS) {
             if (pkt.len > 0) {
-                /* 不用 portMAX_DELAY：DMA 异常时不能让播放任务永久卡死 */
-                i2s_write(I2S_SPK_NUM, pkt.data, pkt.len, &written,
-                          pdMS_TO_TICKS(500));
+                i2s_write(I2S_SPK_NUM, pkt.data, pkt.len, &written, pdMS_TO_TICKS(500));
             }
             last_rx = xTaskGetTickCount();
-        } else if (check_is_playing() &&
-                   (xTaskGetTickCount() - last_rx) > pdMS_TO_TICKS(PLAY_IDLE_MS)) {
-            set_playing(false);
+        } else {
+            i2s_write(I2S_SPK_NUM, silence, sizeof(silence), &written, pdMS_TO_TICKS(500));
+            if (check_is_playing() && (xTaskGetTickCount() - last_rx) > pdMS_TO_TICKS(PLAY_IDLE_MS)) {
+                set_playing(false);
+            }
         }
     }
 }
 
-/* ================= setup / loop ================= */
-void setup()
-{
+/* ---------- setup / loop ---------- */
+void setup() {
     Serial.begin(115200);
     delay(300);
     pinMode(LED_PIN, OUTPUT);
@@ -260,8 +330,10 @@ void setup()
 
     udp_mutex     = xSemaphoreCreateMutex();
     playing_mutex = xSemaphoreCreateMutex();
+    screen_mutex  = xSemaphoreCreateMutex();
     play_queue    = xQueueCreate(PLAY_QUEUE_LEN, sizeof(audio_packet_t));
-    if (!udp_mutex || !playing_mutex || !play_queue) {
+
+    if (!udp_mutex || !playing_mutex || !screen_mutex || !play_queue) {
         Serial.println("[FATAL] FreeRTOS 对象创建失败");
         while (true) delay(1000);
     }
@@ -277,7 +349,7 @@ void setup()
     i2s_zero_dma_buffer(I2S_SPK_NUM);
 
     WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);          // 必须关，否则 UDP 时延抖动/丢包
+    WiFi.setSleep(false);
     wifi_connect(15000);
 
     if (WiFi.status() == WL_CONNECTED) {
@@ -288,18 +360,17 @@ void setup()
         Serial.println("[WiFi] 首次连接失败，loop 中会继续重连");
     }
 
-    /* 栈放大：包结构 1026B 在栈上，4096 太危险 */
-    xTaskCreatePinnedToCore(task_record,   "record",   4096, NULL, 5, NULL, 1);
-    xTaskCreatePinnedToCore(task_udp_recv, "udp_recv", 6144, NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(task_play,     "play",     6144, NULL, 6, NULL, 0);
+    xTaskCreatePinnedToCore(task_screen,   "screen",   10240, NULL, 1, NULL, 0);
+    xTaskCreatePinnedToCore(task_record,   "record",   4096,  NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(task_udp_recv, "udp_recv", 6144,  NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(task_play,     "play",     6144,  NULL, 6, NULL, 0);
 }
 
-void loop()
-{
+void loop() {
     static uint32_t last = 0;
     if (millis() - last >= 2000) {
         last = millis();
-        wifi_ensure();             // 掉线自动重连 + 重新 bind
+        wifi_ensure();
     }
     vTaskDelay(pdMS_TO_TICKS(500));
 }
