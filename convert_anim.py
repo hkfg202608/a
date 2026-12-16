@@ -1,4 +1,7 @@
-import os, subprocess, struct
+
+import os
+import subprocess
+import struct
 
 SRC = "anim_src"
 OUT = "test/anim_data.h"
@@ -24,30 +27,34 @@ def safe_name(fn):
 
 def convert(fn, out_bin):
     vf = (
-        f"fps={FPS},"
-        f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
-        f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"
+        "fps=%d," % FPS
+        + "scale=%d:%d:force_original_aspect_ratio=decrease," % (W, H)
+        + "pad=%d:%d:(ow-iw)/2:(oh-ih)/2" % (W, H)
     )
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", fn]
     if not fn.lower().endswith(".gif"):
         cmd += ["-frames:v", "1"]
     cmd += ["-vf", vf, "-pix_fmt", "rgb565le", "-f", "rawvideo", out_bin]
     subprocess.run(cmd, check=True)
-  results = []
+
+results = []
 total = 0
 for fn in files:
     name = safe_name(fn)
-    tmp = f"/tmp/{name}.bin"
+    tmp = "/tmp/%s.bin" % name
     try:
         convert(fn, tmp)
         data = open(tmp, "rb").read()
     except Exception as e:
         print("convert fail:", fn, e)
         continue
-    n = max(1, len(data) // FRAME_BYTES)
-    n = min(n, MAX_FRAMES)
+    if len(data) < FRAME_BYTES:
+        continue
+    n = len(data) // FRAME_BYTES
+    if n > MAX_FRAMES:
+        n = MAX_FRAMES
     if total + n * FRAME_BYTES > MAX_TOTAL:
-        n = max(1, (MAX_TOTAL - total) // FRAME_BYTES)
+        n = (MAX_TOTAL - total) // FRAME_BYTES
         if n < 1:
             break
     data = data[:n * FRAME_BYTES]
@@ -55,16 +62,22 @@ for fn in files:
     results.append((name, vals, n))
     total += len(data)
 
-out = ["#pragma once", "#include <Arduino.h>", "",
-       f"#define ANIM_W {W}", f"#define ANIM_H {H}", ""]
+out = []
+out.append("#pragma once")
+out.append("#include <Arduino.h>")
+out.append("")
+out.append("#define ANIM_W %d" % W)
+out.append("#define ANIM_H %d" % H)
+out.append("")
+
 for name, vals, n in results:
-    out.append(f"const uint16_t anim_{name}[] PROGMEM = {{")
+    out.append("const uint16_t anim_%s[] PROGMEM = {" % name)
     for i in range(0, len(vals), 16):
-        chunk = ", ".join("0x%04X" % v for v in vals[i:i+16])
+        chunk = ", ".join("0x%04X" % v for v in vals[i:i + 16])
         out.append("  " + chunk + ",")
     out.append("};")
-    out.append(f"const uint16_t anim_{name}_frames = {n};")
-    out.append(f"const uint32_t anim_{name}_len = {len(vals)};")
+    out.append("const uint16_t anim_%s_frames = %d;" % (name, n))
+    out.append("const uint32_t anim_%s_len = %d;" % (name, len(vals)))
     out.append("")
 
 open(OUT, "w").write("\n".join(out))
