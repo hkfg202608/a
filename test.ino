@@ -129,7 +129,7 @@ const AnimDef anims[] = {
   {anim_shengqi1, anim_shengqi1_frames},// 5
   {anim_jiaoao, anim_jiaoao_frames},    // 6
   {anim_aojiao, anim_aojiao_frames},    // 7
-  {anim_bixin, anim_bixin_frames}       // 8
+  {anim_aojiao, anim_aojiao_frames}       // 8
 };
 #define ANIM_COUNT (sizeof(anims) / sizeof(anims[0]))
 
