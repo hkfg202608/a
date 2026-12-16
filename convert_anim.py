@@ -1,4 +1,3 @@
-
 import os
 import subprocess
 import struct
@@ -26,16 +25,30 @@ def safe_name(fn):
     return s
 
 def convert(fn, out_bin):
+    real_fn = fn
+    if fn.lower().endswith(".webp"):
+        png_path = fn[:-5] + ".png"
+        try:
+            subprocess.run(["dwebp", fn, "-o", png_path], check=True)
+            real_fn = png_path
+        except Exception:
+            real_fn = fn
+
     vf = (
         "fps=%d," % FPS
         + "scale=%d:%d:force_original_aspect_ratio=decrease," % (W, H)
         + "pad=%d:%d:(ow-iw)/2:(oh-ih)/2" % (W, H)
     )
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", fn]
-    if not fn.lower().endswith(".gif"):
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", real_fn]
+    if not real_fn.lower().endswith(".gif"):
         cmd += ["-frames:v", "1"]
     cmd += ["-vf", vf, "-pix_fmt", "rgb565le", "-f", "rawvideo", out_bin]
     subprocess.run(cmd, check=True)
+    try:
+        if real_fn != fn:
+            os.remove(real_fn)
+    except:
+        pass
 
 results = []
 total = 0
