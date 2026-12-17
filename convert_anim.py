@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 import os
 import shutil
 import subprocess
@@ -5,7 +6,7 @@ import struct
 
 SRC = "anim_src"
 OUT = "test/anim_data.h"
-W, H = 80, 120          # 左半屏动画尺寸
+W, H = 80, 120
 FRAME_BYTES = W * H * 2
 FPS = 6
 MAX_FRAMES = 6
@@ -13,7 +14,6 @@ MAX_TOTAL = 900 * 1024
 
 os.makedirs(SRC, exist_ok=True)
 
-# 自动搜集根目录下的 bixin.png / bixin.jpg / bixin.webp
 for root, _, fs in os.walk("."):
     if root.startswith("./anim_src") or "/.git" in root:
         continue
