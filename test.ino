@@ -9,6 +9,9 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <U8g2_for_Adafruit_GFX.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
 #include "anim_data.h"
 #include <string.h>
 
@@ -26,8 +29,9 @@
 #define TFT_MOSI 11
 #define TFT_SCLK 12
 
-// K1 按键
 #define BTN_K1_PIN 7
+#define BTN_K2_PIN 14
+#define BTN_K4_PIN 21
 
 const char* ssid = "ChinaNet-VhWH";
 const char* password = "aewekuzr";
@@ -47,9 +51,13 @@ const uint16_t UDP_PORT = 8888;
 #define PLAY_IDLE_MS 300
 #define PKT_MAX 1024
 #define UDP_RX_MAX (1 + MIC_CHUNK * 2)
+#define MAX_MONO_SAMPLES (UDP_RX_MAX / 2)
+
 #define ANIM_X 2
-#define ANIM_Y 2
+#define ANIM_Y 4
 #define ANIM_INTERVAL_MS 140
+#define RIGHT_X 84
+#define WEATHER_URL "http://t.weather.sojson.com/api/weather/city/101280301"
 
 static i2s_config_t i2s_mic_cfg = {
   .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
@@ -92,7 +100,6 @@ static i2s_pin_config_t i2s_spk_pins = {
   .data_out_num = I2S_SPK_DOUT,
   .data_in_num = I2S_PIN_NO_CHANGE
 };
-
 typedef struct {
   uint16_t len;
   uint8_t data[UDP_RX_MAX];
@@ -113,7 +120,19 @@ Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
 U8G2_FOR_ADAFRUIT_GFX u8g2;
 String screen_status = "待机中";
 String screen_text = "请说话...";
+String weather_text = "按K4获取天气";
 bool screen_update = true;
+volatile bool show_weather = false;
+volatile bool weather_refresh = false;
+
+bool is_standby = true;
+int standby_idx = 0;
+int cur_anim = 0;
+uint16_t cur_frame = 0;
+String last_st = "";
+String last_txt = "";
+String last_wea = "";
+bool last_show_wea = false;
 
 struct AnimDef {
   const uint16_t* data;
@@ -121,28 +140,26 @@ struct AnimDef {
 };
 
 const AnimDef anims[] = {
-  {anim_kaixin, anim_kaixin_frames},    // 0
-  {anim_haixiu, anim_haixiu_frames},    // 1
-  {anim_wuliao, anim_wuliao_frames},    // 2
-  {anim_wuliao1, anim_wuliao1_frames},  // 3
-  {anim_shengqi, anim_shengqi_frames},  // 4
-  {anim_shengqi1, anim_shengqi1_frames},// 5
-  {anim_jiaoao, anim_jiaoao_frames},    // 6
-  {anim_aojiao, anim_aojiao_frames},    // 7
-  {anim_aojiao, anim_aojiao_frames}       // 8
+  {anim_kaixin, anim_kaixin_frames},
+  {anim_haixiu, anim_haixiu_frames},
+  {anim_wuliao, anim_wuliao_frames},
+  {anim_wuliao1, anim_wuliao1_frames},
+  {anim_shengqi, anim_shengqi_frames},
+  {anim_shengqi1, anim_shengqi1_frames},
+  {anim_jiaoao, anim_jiaoao_frames},
+  {anim_aojiao, anim_aojiao_frames},
+  {anim_bixin, anim_bixin_frames}
 };
 #define ANIM_COUNT (sizeof(anims) / sizeof(anims[0]))
-
-// 待机循环：kaixin, haixiu, wuliao, shengqi, shengqi1, aojiao
 static const int standby_list[] = {0, 1, 2, 4, 5, 7};
 #define STANDBY_COUNT (sizeof(standby_list) / sizeof(standby_list[0]))
+
 static bool udp_send(const uint8_t* buf, size_t len) {
   if (xSemaphoreTake(udp_mutex, pdMS_TO_TICKS(50)) != pdTRUE) return false;
   bool ok = false;
   if (udp.beginPacket(termux_ip, UDP_PORT) == 1) {
     size_t written = udp.write(buf, len);
     ok = (written == len) && (udp.endPacket() == 1);
-    if (written != len) udp.endPacket();
   }
   xSemaphoreGive(udp_mutex);
   return ok;
@@ -177,7 +194,6 @@ static void set_playing(bool value) {
   is_playing = value;
   xSemaphoreGive(playing_mutex);
 }
-
 static void wifi_bind_udp() {
   if (xSemaphoreTake(udp_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
     udp.stop();
@@ -217,9 +233,9 @@ void wifi_ensure() {
 }
 
 int select_anim_for_status(const String& st) {
-  if (st == "聆听中") return 3;  // wuliao1
-  if (st == "思考中") return 8;  // bixin
-  if (st == "说话中") return 6;  // jiaoao
+  if (st == "聆听中") return 3;
+  if (st == "思考中") return 8;
+  if (st == "说话中") return 6;
   return standby_list[0];
 }
 
@@ -232,69 +248,121 @@ void draw_anim_frame(int idx, uint16_t frame) {
     ad.data + (uint32_t)frame * ANIM_W * ANIM_H,
     ANIM_W, ANIM_H);
 }
+
+void task_weather(void* arg) {
+  static DynamicJsonDocument doc(8192);
+  for (;;) {
+    if (show_weather && weather_refresh && WiFi.status() == WL_CONNECTED) {
+      weather_refresh = false;
+      String new_text = "天气获取中...";
+      HTTPClient http;
+      http.setTimeout(5000);
+      http.begin(WEATHER_URL);
+      int code = http.GET();
+      if (code == 200) {
+        String payload = http.getString();
+        doc.clear();
+        DeserializationError err = deserializeJson(doc, payload);
+        if (!err) {
+          String city = doc["cityInfo"]["city"].as<String>();
+          String tem = doc["data"]["tem"].as<String>();
+          String wea = doc["data"]["wea"].as<String>();
+          new_text = city + "\n" + tem + "°C\n" + wea;
+        } else {
+          new_text = "天气解析失败";
+        }
+      } else {
+        new_text = "天气请求失败";
+      }
+      http.end();
+      xSemaphoreTake(screen_mutex, portMAX_DELAY);
+      weather_text = new_text;
+      screen_update = true;
+      xSemaphoreGive(screen_mutex);
+    }
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+}
+void draw_wrapped_text(int x, int& y, const String& s) {
+  String rem = s;
+  while (rem.length() > 0 && y < 152) {
+    if (rem[0] == '\n') { rem.remove(0, 1); y += 14; continue; }
+    if (u8g2.getUTF8Width(rem.c_str()) <= 42) {
+      u8g2.setCursor(x, y);
+      u8g2.print(rem.c_str());
+      y += 14;
+      break;
+    }
+    int cut = 1, last_ok = 1;
+    while (cut < (int)rem.length()) {
+      unsigned char c = (unsigned char)rem[cut];
+      if ((c & 0xC0) != 0x80) {
+        if (u8g2.getUTF8Width(rem.substring(0, cut).c_str()) <= 42)
+          last_ok = cut;
+        else break;
+      }
+      cut++;
+    }
+    if (u8g2.getUTF8Width(rem.substring(0, cut).c_str()) <= 42)
+      last_ok = cut;
+    u8g2.setCursor(x, y);
+    u8g2.print(rem.substring(0, last_ok).c_str());
+    rem.remove(0, last_ok);
+    y += 14;
+  }
+}
+
+void draw_right_panel(const String& st, const String& txt,
+                      const String& wea, bool show_wea) {
+  tft.fillRect(RIGHT_X, 0, 128 - RIGHT_X, 160, ST77XX_BLACK);
+  u8g2.setForegroundColor(ST77XX_WHITE);
+  u8g2.setBackgroundColor(ST77XX_BLACK);
+  u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+  int y = 14;
+  if (show_wea) {
+    time_t now = time(nullptr);
+    struct tm* ti = localtime(&now);
+    char dbuf[24];
+    if (ti && ti->tm_year >= 120) {
+      snprintf(dbuf, sizeof(dbuf), "%02d/%02d %02d:%02d",
+               ti->tm_mon + 1, ti->tm_mday, ti->tm_hour, ti->tm_min);
+    } else {
+      strcpy(dbuf, "时间同步中");
+    }
+    draw_wrapped_text(RIGHT_X, y, String(dbuf));
+    draw_wrapped_text(RIGHT_X, y, wea);
+  } else {
+    draw_wrapped_text(RIGHT_X, y, st);
+    y += 4;
+    draw_wrapped_text(RIGHT_X, y, txt);
+  }
+}
+
 void task_screen(void* arg) {
-  tft.initR(INITR_BLACKTAB);
-  tft.setRotation(3);
-  tft.fillScreen(ST77XX_BLACK);
-  u8g2.begin(tft);
-  u8g2.setFont(u8g2_font_wqy12_t_gb2312b);
-
-  pinMode(BTN_K1_PIN, INPUT_PULLUP);
-
-  bool is_standby = true;
-  int standby_idx = 0;
-  int cur_anim = standby_list[0];
-  uint16_t cur_frame = 0;
   TickType_t last_frame_tick = xTaskGetTickCount();
-  bool last_btn = false;
-  uint32_t last_btn_ms = 0;
+  bool last1 = false, last2 = false, last4 = false;
+  uint32_t last1_ms = 0, last2_ms = 0, last4_ms = 0;
 
   for (;;) {
-    String st, tx;
-    bool need = false;
     xSemaphoreTake(screen_mutex, portMAX_DELAY);
-    if (screen_update) {
-      st = screen_status;
-      tx = screen_text;
-      screen_update = false;
-      need = true;
-    }
+    String st = screen_status;
+    String txt = screen_text;
+    String wea = weather_text;
+    bool upd = screen_update;
+    screen_update = false;
     xSemaphoreGive(screen_mutex);
 
-    if (need) {
-      tft.fillScreen(ST77XX_BLACK);
-      u8g2.setForegroundColor(ST77XX_YELLOW);
-      u8g2.setCursor(102, 36);
-      u8g2.print(st);
-      u8g2.setForegroundColor(ST77XX_WHITE);
-      int y = 86;
-      int start = 0;
-      while (start < (int)tx.length() && y < 126) {
-        int nl = tx.indexOf('\n', start);
-        String line = (nl < 0) ? tx.substring(start) : tx.substring(start, nl);
-        u8g2.setCursor(4, y);
-        u8g2.print(line);
-        y += 14;
-        if (nl < 0) break;
-        start = nl + 1;
-      }
-
-      if (st == "待机中") {
-        is_standby = true;
-        cur_anim = standby_list[standby_idx];
-      } else {
-        is_standby = false;
-        cur_anim = select_anim_for_status(st);
-      }
+    bool new_standby = (st == "待机中");
+    if (new_standby != is_standby) {
+      is_standby = new_standby;
       cur_frame = 0;
-      last_frame_tick = xTaskGetTickCount();
-      draw_anim_frame(cur_anim, cur_frame);
     }
+    if (is_standby) cur_anim = standby_list[standby_idx];
+    else cur_anim = select_anim_for_status(st);
 
-    // K1 在待机时切换待机动画
-    bool btn = (digitalRead(BTN_K1_PIN) == LOW);
-    if (btn && !last_btn && millis() - last_btn_ms > 50) {
-      last_btn_ms = millis();
+    bool b1 = (digitalRead(BTN_K1_PIN) == LOW);
+    if (b1 && !last1 && millis() - last1_ms > 50) {
+      last1_ms = millis();
       if (is_standby) {
         standby_idx = (standby_idx + 1) % STANDBY_COUNT;
         cur_anim = standby_list[standby_idx];
@@ -302,7 +370,35 @@ void task_screen(void* arg) {
         draw_anim_frame(cur_anim, cur_frame);
       }
     }
-    last_btn = btn;
+    last1 = b1;
+
+    bool b2 = (digitalRead(BTN_K2_PIN) == LOW);
+    if (b2 && !last2 && millis() - last2_ms > 50) {
+      last2_ms = millis();
+      if (is_standby) {
+        standby_idx = (standby_idx - 1 + STANDBY_COUNT) % STANDBY_COUNT;
+        cur_anim = standby_list[standby_idx];
+        cur_frame = 0;
+        draw_anim_frame(cur_anim, cur_frame);
+      }
+    }
+    last2 = b2;
+
+    bool b4 = (digitalRead(BTN_K4_PIN) == LOW);
+    if (b4 && !last4 && millis() - last4_ms > 50) {
+      last4_ms = millis();
+      show_weather = !show_weather;
+      weather_refresh = true;
+      upd = true;
+    }
+    last4 = b4;
+
+    if (upd || st != last_st || txt != last_txt ||
+        wea != last_wea || (bool)show_weather != last_show_wea) {
+      last_st = st; last_txt = txt; last_wea = wea;
+      last_show_wea = show_weather;
+      draw_right_panel(st, txt, wea, show_weather);
+    }
 
     TickType_t now = xTaskGetTickCount();
     if (now - last_frame_tick >= pdMS_TO_TICKS(ANIM_INTERVAL_MS)) {
@@ -315,7 +411,6 @@ void task_screen(void* arg) {
     vTaskDelay(pdMS_TO_TICKS(30));
   }
 }
-
 void task_record(void* arg) {
   int32_t raw[MIC_CHUNK];
   size_t bytes_read = 0;
@@ -345,6 +440,7 @@ void task_record(void* arg) {
     }
   }
 }
+
 void task_udp_recv(void* arg) {
   static uint8_t rx_buf[PKT_MAX];
   static char tmp_str[PKT_MAX];
@@ -376,7 +472,6 @@ void task_udp_recv(void* arg) {
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 }
-
 void task_play(void* arg) {
   audio_packet_t pkt;
   size_t written = 0;
@@ -388,8 +483,7 @@ void task_play(void* arg) {
   for (;;) {
     if (xQueueReceive(play_queue, &pkt, pdMS_TO_TICKS(20)) == pdPASS) {
       int samples = pkt.len / 2;
-      if (samples > (int)(sizeof(stereo_buf) / (2 * sizeof(int16_t))))
-        samples = sizeof(stereo_buf) / (2 * sizeof(int16_t));
+      if (samples > MAX_MONO_SAMPLES) samples = MAX_MONO_SAMPLES;
       const int16_t* mono = (const int16_t*)pkt.data;
       for (int i = 0; i < samples; ++i) {
         lp += 0.85f * ((float)mono[i] - lp);
@@ -403,8 +497,9 @@ void task_play(void* arg) {
                   pdMS_TO_TICKS(100));
       last_rx = xTaskGetTickCount();
     } else {
-      lp = 0.0f;
-      i2s_write(I2S_SPK_NUM, silence_buf, sizeof(silence_buf), &written, pdMS_TO_TICKS(100));
+      lp *= 0.8f;
+      i2s_write(I2S_SPK_NUM, silence_buf, sizeof(silence_buf),
+                &written, pdMS_TO_TICKS(100));
       if (check_is_playing() &&
           xTaskGetTickCount() - last_rx > pdMS_TO_TICKS(PLAY_IDLE_MS)) {
         set_playing(false);
@@ -419,6 +514,8 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
   pinMode(BTN_K1_PIN, INPUT_PULLUP);
+  pinMode(BTN_K2_PIN, INPUT_PULLUP);
+  pinMode(BTN_K4_PIN, INPUT_PULLUP);
 
   udp_mutex = xSemaphoreCreateMutex();
   playing_mutex = xSemaphoreCreateMutex();
@@ -428,6 +525,11 @@ void setup() {
     Serial.println("FreeRTOS 对象创建失败");
     while (true) delay(1000);
   }
+
+  tft.initR(INITR_BLACKTAB);
+  tft.setRotation(0);
+  tft.fillScreen(ST77XX_BLACK);
+  u8g2.begin(tft);
 
   if (i2s_driver_install(I2S_MIC_NUM, &i2s_mic_cfg, 0, NULL) != ESP_OK ||
       i2s_set_pin(I2S_MIC_NUM, &i2s_mic_pins) != ESP_OK) {
@@ -449,10 +551,12 @@ void setup() {
   if (WiFi.status() == WL_CONNECTED) {
     wifi_bind_udp();
     digitalWrite(LED_PIN, HIGH);
+    configTime(8 * 3600, 0, "ntp.aliyun.com", "pool.ntp.org");
   }
 
   xTaskCreatePinnedToCore(task_screen, "screen", 10240, NULL, 1, NULL, 0);
-  xTaskCreatePinnedToCore(task_record, "record", 4096, NULL, 5, NULL, 1);
+  xTaskCreatePinnedToCore(task_weather, "weather", 20480, NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(task_record, "record", 6144, NULL, 5, NULL, 1);
   xTaskCreatePinnedToCore(task_udp_recv, "udp_recv", 6144, NULL, 4, NULL, 0);
   xTaskCreatePinnedToCore(task_play, "play", 6144, NULL, 6, NULL, 1);
 }
