@@ -13,7 +13,7 @@ jobs:
         run: |
           pip install pyserial
           sudo apt-get update
-          sudo apt-get install -y ffmpeg unzip
+          sudo apt-get install -y ffmpeg unzip webp
       - name: Install Arduino CLI
         uses: arduino/setup-arduino-cli@v1
       - name: Setup ESP32
@@ -27,6 +27,7 @@ jobs:
           arduino-cli lib install "Adafruit ST7735 and ST7789 Library"
           arduino-cli lib install "Adafruit GFX Library"
           arduino-cli lib install "U8g2_for_Adafruit_GFX"
+          arduino-cli lib install "ArduinoJson@6.21.5"
       - name: Prepare Sketch and Convert Animations
         run: |
           mkdir -p output
