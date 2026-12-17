@@ -285,9 +285,13 @@ void task_weather(void* arg) {
 }
 void draw_wrapped_text(int x, int& y, const String& s) {
   String rem = s;
-  while (rem.length() > 0 && y < 152) {
-    if (rem[0] == '\n') { rem.remove(0, 1); y += 14; continue; }
-    if (u8g2.getUTF8Width(rem.c_str()) <= 42) {
+  while (rem.length() > 0 && y < 118) {
+    if (rem[0] == '\n') {
+      rem.remove(0, 1);
+      y += 14;
+      continue;
+    }
+    if (u8g2.getUTF8Width(rem.c_str()) <= 72) {
       u8g2.setCursor(x, y);
       u8g2.print(rem.c_str());
       y += 14;
@@ -297,13 +301,13 @@ void draw_wrapped_text(int x, int& y, const String& s) {
     while (cut < (int)rem.length()) {
       unsigned char c = (unsigned char)rem[cut];
       if ((c & 0xC0) != 0x80) {
-        if (u8g2.getUTF8Width(rem.substring(0, cut).c_str()) <= 42)
+        if (u8g2.getUTF8Width(rem.substring(0, cut).c_str()) <= 72)
           last_ok = cut;
         else break;
       }
       cut++;
     }
-    if (u8g2.getUTF8Width(rem.substring(0, cut).c_str()) <= 42)
+    if (u8g2.getUTF8Width(rem.substring(0, cut).c_str()) <= 72)
       last_ok = cut;
     u8g2.setCursor(x, y);
     u8g2.print(rem.substring(0, last_ok).c_str());
@@ -314,7 +318,7 @@ void draw_wrapped_text(int x, int& y, const String& s) {
 
 void draw_right_panel(const String& st, const String& txt,
                       const String& wea, bool show_wea) {
-  tft.fillRect(RIGHT_X, 0, 128 - RIGHT_X, 160, ST77XX_BLACK);
+  tft.fillRect(RIGHT_X, 0, 160 - RIGHT_X, 128, ST77XX_BLACK);
   u8g2.setForegroundColor(ST77XX_WHITE);
   u8g2.setBackgroundColor(ST77XX_BLACK);
   u8g2.setFont(u8g2_font_wqy12_t_gb2312);
@@ -337,7 +341,6 @@ void draw_right_panel(const String& st, const String& txt,
     draw_wrapped_text(RIGHT_X, y, txt);
   }
 }
-
 void task_screen(void* arg) {
   TickType_t last_frame_tick = xTaskGetTickCount();
   bool last1 = false, last2 = false, last4 = false;
@@ -527,7 +530,7 @@ void setup() {
   }
 
   tft.initR(INITR_BLACKTAB);
-  tft.setRotation(0);
+  tft.setRotation(3);
   tft.fillScreen(ST77XX_BLACK);
   u8g2.begin(tft);
 
