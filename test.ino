@@ -45,12 +45,14 @@ const uint16_t UDP_PORT = 8888;
 #define UDP_HEAD   0x00
 #define UDP_STATUS 0x01
 #define UDP_TEXT   0x02
+#define UDP_WEATHER 0x03   // 新增：K4请求Termux播报天气TTS
 
 #define MIC_CHUNK 256
 #define MIC_SHIFT 11
 #define MAX_AUDIO_BYTES 2048
-#define PLAY_QUEUE_LEN 16
-#define PLAY_IDLE_MS 700
+#define PLAY_QUEUE_LEN 32     // 16→32 加大抖动缓冲，治卡顿滋滋
+#define PLAY_PREBUF   6       // 新增：起播前先攒6包(约192ms)吸收抖动
+#define PLAY_IDLE_MS  700
 #define PKT_MAX 2052
 #define UDP_RX_MAX (1 + MAX_AUDIO_BYTES)
 
@@ -80,7 +82,6 @@ static i2s_pin_config_t i2s_mic_pins = {
   .data_out_num = I2S_PIN_NO_CHANGE,
   .data_in_num = I2S_MIC_DIN
 };
-
 static i2s_config_t i2s_spk_cfg = {
   .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
   .sample_rate = SAMPLE_RATE,
@@ -88,7 +89,7 @@ static i2s_config_t i2s_spk_cfg = {
   .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
   .communication_format = I2S_COMM_FORMAT_STAND_I2S,
   .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-  .dma_buf_count = 16,
+  .dma_buf_count = 20,      // 16→20 加大DMA缓冲，减少欠载
   .dma_buf_len = 512,
   .use_apll = false,
   .tx_desc_auto_clear = true,
@@ -101,6 +102,7 @@ static i2s_pin_config_t i2s_spk_pins = {
   .data_out_num = I2S_SPK_DOUT,
   .data_in_num = I2S_PIN_NO_CHANGE
 };
+
 typedef struct {
   uint16_t len;
   uint8_t data[MAX_AUDIO_BYTES];
@@ -160,7 +162,6 @@ const AnimDef anims[] = {
 #define ANIM_COUNT (sizeof(anims) / sizeof(anims[0]))
 static const int standby_list[] = {0, 1, 2, 4, 5, 7};
 #define STANDBY_COUNT (sizeof(standby_list) / sizeof(standby_list[0]))
-
 static bool udp_send(const uint8_t* buf, size_t len) {
   if (xSemaphoreTake(udp_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return false;
   bool ok = false;
@@ -207,6 +208,7 @@ static void set_playing(bool value) {
   is_playing = value;
   xSemaphoreGive(playing_mutex);
 }
+
 static void wifi_bind_udp() {
   if (xSemaphoreTake(udp_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
     udp.stop();
@@ -251,7 +253,6 @@ void task_wifi(void* arg) {
       digitalWrite(LED_PIN, led_on ? HIGH : LOW);
       if (millis() - last_try > 15000) {
         last_try = millis();
-        Serial.println("[WiFi] reconnect...");
         WiFi.disconnect();
         WiFi.begin(ssid, password);
       }
@@ -266,7 +267,6 @@ int select_anim_for_status(const String& st) {
   if (st.indexOf("说话") >= 0) return 6;
   return standby_list[0];
 }
-
 void draw_anim_frame(int idx, uint16_t frame) {
   if (idx < 0 || idx >= (int)ANIM_COUNT) return;
   const AnimDef& ad = anims[idx];
@@ -291,6 +291,7 @@ String weather_code_cn(int code) {
   if (code >= 95) return "雷阵雨";
   return "未知";
 }
+
 void task_weather(void* arg) {
   static DynamicJsonDocument doc(3072);
   static WiFiClientSecure client;
@@ -333,6 +334,7 @@ void task_weather(void* arg) {
     vTaskDelay(pdMS_TO_TICKS(300));
   }
 }
+
 void draw_wrapped_text(int x, int& y, const String& s) {
   String rem = s;
   while (rem.length() > 0 && y < 118) {
@@ -370,7 +372,6 @@ void draw_wrapped_text(int x, int& y, const String& s) {
     }
   }
 }
-
 void draw_right_panel(const String& st, const String& txt,
                       const String& wea, bool show_wea) {
   tft.fillRect(RIGHT_X, 0, 160 - RIGHT_X, 128, ST77XX_BLACK);
@@ -396,6 +397,7 @@ void draw_right_panel(const String& st, const String& txt,
     draw_wrapped_text(RIGHT_X, y, txt);
   }
 }
+
 void task_button(void* arg) {
   bool last1 = false, last2 = false, last4 = false;
   uint32_t t1 = 0, t2 = 0, t4 = 0;
@@ -462,12 +464,16 @@ void task_screen(void* arg) {
         anim_dirty = true;
       }
     }
-
     if (btn_k4_req) {
       btn_k4_req = false;
       show_weather = !show_weather;
       weather_refresh = true;
       upd = true;
+      // 新增：切换到显示天气时，发0x03给Termux触发天气TTS播报
+      if (show_weather && WiFi.status() == WL_CONNECTED) {
+        uint8_t wcmd = UDP_WEATHER;
+        udp_send(&wcmd, 1);
+      }
     }
 
     if (is_standby) cur_anim = standby_list[standby_idx];
@@ -500,9 +506,11 @@ void task_screen(void* arg) {
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
+
 void task_record(void* arg) {
   int32_t raw[MIC_CHUNK];
   size_t bytes_read = 0;
+  static float hp_x = 0.0f, hp_y = 0.0f;
   for (;;) {
     if (i2s_read(I2S_MIC_NUM, raw, sizeof(raw), &bytes_read,
                  pdMS_TO_TICKS(100)) != ESP_OK || bytes_read == 0) {
@@ -511,13 +519,19 @@ void task_record(void* arg) {
     }
     if (check_is_playing()) {
       mic_buf_ptr = 0;
+      hp_x = 0.0f;
+      hp_y = 0.0f;
       continue;
     }
     int samples = bytes_read / sizeof(int32_t);
     for (int i = 0; i < samples; ++i) {
-      int32_t value = raw[i] >> MIC_SHIFT;
+      float x = (float)(raw[i] >> MIC_SHIFT);
+      hp_y = 0.995f * (hp_y + x - hp_x);
+      hp_x = x;
+      int32_t value = (int32_t)hp_y;
       if (value > 32767) value = 32767;
       if (value < -32768) value = -32768;
+      if (value > -20 && value < 20) value = 0;
       mic_buf[mic_buf_ptr++] = (int16_t)value;
       if (mic_buf_ptr == MIC_CHUNK) {
         tx_buf[0] = UDP_HEAD;
@@ -529,7 +543,6 @@ void task_record(void* arg) {
     }
   }
 }
-
 void task_udp_recv(void* arg) {
   static uint8_t rx_buf[PKT_MAX];
   static char tmp_str[PKT_MAX];
@@ -549,7 +562,7 @@ void task_udp_recv(void* arg) {
         pkt.len = (uint16_t)payload;
         memcpy(pkt.data, rx_buf + 1, payload);
         if (xQueueSend(play_queue, &pkt, 0) == pdTRUE) {
-          set_playing(true);
+          // 起播交给task_play的预缓冲逻辑判定，这里不直接置playing
         } else {
           drop_cnt++;
           if (drop_cnt % 20 == 1) {
@@ -570,6 +583,7 @@ void task_udp_recv(void* arg) {
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 }
+
 static bool i2s_write_all(const int16_t* buf, size_t bytes) {
   const uint8_t* p = (const uint8_t*)buf;
   size_t remaining = bytes;
@@ -605,37 +619,54 @@ static void feed_pkt(const audio_packet_t& p, bool fade_in) {
   }
   i2s_write_all(stereo_buf, samples * 2 * sizeof(int16_t));
 }
+// 新增：欠载时补一小段静音，避免DMA重复上一帧产生“滋滋/咔哒”
+static void feed_silence(int frames) {
+  static int16_t silent[512];
+  if (frames > 256) frames = 256;
+  for (int i = 0; i < frames * 2; i++) silent[i] = 0;
+  i2s_write_all(silent, frames * 2 * sizeof(int16_t));
+}
 
 void task_play(void* arg) {
   audio_packet_t pkt;
   bool active = false;
-  TickType_t last_rx = xTaskGetTickCount();
+  TickType_t last_rx = 0;
 
   for (;;) {
     if (!active) {
-      if (xQueueReceive(play_queue, &pkt, pdMS_TO_TICKS(20)) == pdPASS) {
+      // 关键修复：起播前先攒够 PLAY_PREBUF 个包再播，
+      // 把Wi-Fi抖动吸收在缓冲里，不再把抖动播成“咔咔/滋滋”
+      if (uxQueueMessagesWaiting(play_queue) >= PLAY_PREBUF) {
         active = true;
         last_rx = xTaskGetTickCount();
-        feed_pkt(pkt, true);
+        set_playing(true);
+        i2s_zero_dma_buffer(I2S_SPK_NUM);  // 清DMA残留，杜绝启动杂音
+        if (xQueueReceive(play_queue, &pkt, 0) == pdPASS)
+          feed_pkt(pkt, true);             // 首包淡入
       } else {
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(3));
       }
       continue;
     }
 
-    if (xQueueReceive(play_queue, &pkt, pdMS_TO_TICKS(20)) == pdPASS) {
+    if (xQueueReceive(play_queue, &pkt, pdMS_TO_TICKS(30)) == pdPASS) {
       feed_pkt(pkt, false);
       last_rx = xTaskGetTickCount();
     } else {
+      // 队列暂时空了但还没到结束：补静音续上，绝不重复脏数据
       if (xTaskGetTickCount() - last_rx > pdMS_TO_TICKS(PLAY_IDLE_MS)) {
         active = false;
         set_playing(false);
+        i2s_zero_dma_buffer(I2S_SPK_NUM);  // 播完清DMA，消除尾音杂音
+        // 清空可能残留的半包，防止下次起播串音
+        xQueueReset(play_queue);
       } else {
-        vTaskDelay(pdMS_TO_TICKS(5));
+        feed_silence(64);
       }
     }
   }
 }
+
 void setup() {
   Serial.begin(115200);
   delay(300);
@@ -663,7 +694,6 @@ void setup() {
   tft.setRotation(3);
   tft.fillScreen(ST77XX_BLACK);
   u8g2.begin(tft);
-
   if (i2s_driver_install(I2S_MIC_NUM, &i2s_mic_cfg, 0, NULL) != ESP_OK ||
       i2s_set_pin(I2S_MIC_NUM, &i2s_mic_pins) != ESP_OK) {
     Serial.println("麦克风 I2S 初始化失败");
