@@ -503,7 +503,6 @@ void task_screen(void* arg) {
 void task_record(void* arg) {
   int32_t raw[MIC_CHUNK];
   size_t bytes_read = 0;
-  static float hp_x = 0.0f, hp_y = 0.0f;
   for (;;) {
     if (i2s_read(I2S_MIC_NUM, raw, sizeof(raw), &bytes_read,
                  pdMS_TO_TICKS(100)) != ESP_OK || bytes_read == 0) {
@@ -512,19 +511,13 @@ void task_record(void* arg) {
     }
     if (check_is_playing()) {
       mic_buf_ptr = 0;
-      hp_x = 0.0f;
-      hp_y = 0.0f;
       continue;
     }
     int samples = bytes_read / sizeof(int32_t);
     for (int i = 0; i < samples; ++i) {
-      float x = (float)(raw[i] >> MIC_SHIFT);
-      hp_y = 0.995f * (hp_y + x - hp_x);
-      hp_x = x;
-      int32_t value = (int32_t)hp_y;
+      int32_t value = raw[i] >> MIC_SHIFT;
       if (value > 32767) value = 32767;
       if (value < -32768) value = -32768;
-      if (value > -20 && value < 20) value = 0;
       mic_buf[mic_buf_ptr++] = (int16_t)value;
       if (mic_buf_ptr == MIC_CHUNK) {
         tx_buf[0] = UDP_HEAD;
