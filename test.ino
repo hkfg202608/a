@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <WiFiClientSecure.h>
 #include <driver/i2s.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -57,7 +58,7 @@ const uint16_t UDP_PORT = 8888;
 #define ANIM_Y 4
 #define ANIM_INTERVAL_MS 90
 #define RIGHT_X 84
-#define WEATHER_URL "http://api.open-meteo.com/v1/forecast?latitude=23.1115&longitude=114.4152&current_weather=true"
+#define WEATHER_URL "https://api.open-meteo.com/v1/forecast?latitude=23.1115&longitude=114.4152&current_weather=true"
 
 static i2s_config_t i2s_mic_cfg = {
   .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
@@ -68,7 +69,7 @@ static i2s_config_t i2s_mic_cfg = {
   .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
   .dma_buf_count = 8,
   .dma_buf_len = 256,
-  .use_apll = true,
+  .use_apll = false,
   .tx_desc_auto_clear = false,
   .fixed_mclk = 0
 };
@@ -87,9 +88,9 @@ static i2s_config_t i2s_spk_cfg = {
   .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
   .communication_format = I2S_COMM_FORMAT_STAND_I2S,
   .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-  .dma_buf_count = 8,
-  .dma_buf_len = 256,
-  .use_apll = true,
+  .dma_buf_count = 16,
+  .dma_buf_len = 512,
+  .use_apll = false,
   .tx_desc_auto_clear = true,
   .fixed_mclk = 0
 };
@@ -279,7 +280,8 @@ String weather_code_cn(int code) {
 }
 
 void task_weather(void* arg) {
-  static DynamicJsonDocument doc(2048);
+  static DynamicJsonDocument doc(3072);
+  static WiFiClientSecure client;
   uint32_t last_fetch = 0;
   for (;;) {
     if (show_weather && WiFi.status() == WL_CONNECTED) {
@@ -288,8 +290,9 @@ void task_weather(void* arg) {
         last_fetch = millis();
         String new_text = "惠州天气获取中...";
         HTTPClient http;
-        http.setTimeout(5000);
-        http.begin(WEATHER_URL);
+        client.setInsecure();
+        http.setTimeout(6000);
+        http.begin(client, WEATHER_URL);
         int code = http.GET();
         if (code == 200) {
           String payload = http.getString();
@@ -300,7 +303,7 @@ void task_weather(void* arg) {
             int wcode = doc["current_weather"]["weathercode"] | -1;
             String wea = weather_code_cn(wcode);
             char buf[64];
-            snprintf(buf, sizeof(buf), "惠州\n%.0f℃\n%s", temp, wea.c_str());
+            snprintf(buf, sizeof(buf), "惠州\n%.0f度\n%s", temp, wea.c_str());
             new_text = String(buf);
           } else {
             new_text = "天气解析失败";
@@ -321,33 +324,38 @@ void task_weather(void* arg) {
 void draw_wrapped_text(int x, int& y, const String& s) {
   String rem = s;
   while (rem.length() > 0 && y < 118) {
-    if (rem[0] == '\n') {
-      rem.remove(0, 1);
+    int nl = rem.indexOf('\n');
+    String line = (nl >= 0) ? rem.substring(0, nl) : rem;
+    if (nl >= 0) rem.remove(0, nl + 1);
+    else rem = "";
+    if (line.length() == 0) {
       y += 14;
       continue;
     }
-    if (u8g2.getUTF8Width(rem.c_str()) <= 72) {
-      u8g2.setCursor(x, y);
-      u8g2.print(rem.c_str());
-      y += 14;
-      break;
-    }
-    int cut = 1, last_ok = 1;
-    while (cut < (int)rem.length()) {
-      unsigned char c = (unsigned char)rem[cut];
-      if ((c & 0xC0) != 0x80) {
-        if (u8g2.getUTF8Width(rem.substring(0, cut).c_str()) <= 72)
-          last_ok = cut;
-        else break;
+    while (line.length() > 0 && y < 118) {
+      if (u8g2.getUTF8Width(line.c_str()) <= 72) {
+        u8g2.setCursor(x, y);
+        u8g2.print(line.c_str());
+        y += 14;
+        break;
       }
-      cut++;
+      int cut = 1, last_ok = 1;
+      while (cut < (int)line.length()) {
+        unsigned char c = (unsigned char)line[cut];
+        if ((c & 0xC0) != 0x80) {
+          if (u8g2.getUTF8Width(line.substring(0, cut).c_str()) <= 72)
+            last_ok = cut;
+          else break;
+        }
+        cut++;
+      }
+      if (u8g2.getUTF8Width(line.substring(0, cut).c_str()) <= 72)
+        last_ok = cut;
+      u8g2.setCursor(x, y);
+      u8g2.print(line.substring(0, last_ok).c_str());
+      line.remove(0, last_ok);
+      y += 14;
     }
-    if (u8g2.getUTF8Width(rem.substring(0, cut).c_str()) <= 72)
-      last_ok = cut;
-    u8g2.setCursor(x, y);
-    u8g2.print(rem.substring(0, last_ok).c_str());
-    rem.remove(0, last_ok);
-    y += 14;
   }
 }
 
@@ -427,7 +435,7 @@ void task_screen(void* arg) {
 
     if (btn_k1_req) {
       btn_k1_req = false;
-      if (is_standby) {
+      if (is_standby || !check_is_playing()) {
         standby_idx = (standby_idx + 1) % STANDBY_COUNT;
         cur_frame = 0;
         anim_dirty = true;
@@ -436,7 +444,7 @@ void task_screen(void* arg) {
 
     if (btn_k2_req) {
       btn_k2_req = false;
-      if (is_standby) {
+      if (is_standby || !check_is_playing()) {
         standby_idx = (standby_idx - 1 + STANDBY_COUNT) % STANDBY_COUNT;
         cur_frame = 0;
         anim_dirty = true;
