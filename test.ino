@@ -216,34 +216,47 @@ static void wifi_bind_udp() {
 }
 
 void task_wifi(void* arg) {
-  uint32_t last_try = 0;
+  uint32_t last_try = millis();
   uint32_t last_ntp = 0;
   bool was_connected = false;
+  bool led_on = false;
+
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
   for (;;) {
     if (WiFi.status() == WL_CONNECTED) {
       digitalWrite(LED_PIN, HIGH);
+      led_on = true;
       if (!was_connected) {
         was_connected = true;
         wifi_bind_udp();
+        Serial.println("[WiFi] connected, UDP bound");
         configTime(8 * 3600, 0, "ntp.aliyun.com", "pool.ntp.org");
         last_ntp = millis();
-        Serial.println("[WiFi] connected, UDP bound");
       }
       time_t now = time(nullptr);
       if (now < 1700000000 && millis() - last_ntp > 30000) {
         last_ntp = millis();
         configTime(8 * 3600, 0, "ntp.aliyun.com", "pool.ntp.org");
       }
+      vTaskDelay(pdMS_TO_TICKS(300));
     } else {
-      was_connected = false;
-      digitalWrite(LED_PIN, LOW);
-      if (millis() - last_try > 5000) {
+      if (was_connected) {
+        was_connected = false;
         last_try = millis();
+        Serial.println("[WiFi] lost, retrying...");
+      }
+      led_on = !led_on;
+      digitalWrite(LED_PIN, led_on ? HIGH : LOW);
+      if (millis() - last_try > 15000) {
+        last_try = millis();
+        Serial.println("[WiFi] reconnect...");
         WiFi.disconnect();
         WiFi.begin(ssid, password);
       }
+      vTaskDelay(pdMS_TO_TICKS(200));
     }
-    vTaskDelay(pdMS_TO_TICKS(500));
   }
 }
 
@@ -278,7 +291,6 @@ String weather_code_cn(int code) {
   if (code >= 95) return "雷阵雨";
   return "未知";
 }
-
 void task_weather(void* arg) {
   static DynamicJsonDocument doc(3072);
   static WiFiClientSecure client;
@@ -677,7 +689,7 @@ void setup() {
   WiFi.setSleep(false);
   WiFi.begin(ssid, password);
 
-  xTaskCreatePinnedToCore(task_wifi, "wifi", 4096, NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(task_wifi, "wifi", 8192, NULL, 2, NULL, 0);
   xTaskCreatePinnedToCore(task_button, "btn", 2048, NULL, 3, NULL, 0);
   xTaskCreatePinnedToCore(task_screen, "screen", 10240, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(task_weather, "weather", 16384, NULL, 2, NULL, 0);
