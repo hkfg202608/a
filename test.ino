@@ -118,8 +118,9 @@ int mic_buf_ptr = 0;
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_RST);
 U8G2_FOR_ADAFRUIT_GFX u8g2;
 
+int voice_mode = 0; // 0:edge 1:flash 2:plus
 String screen_status = "待机中";
-String screen_text = "请说“茜特菈莉”...";
+String screen_text = "请说“茜特菈莉”...\n长K4:模1 长K1:模2";
 String weather_text = "惠城区\n--度\n--";
 bool screen_update = true;
 volatile bool show_weather = false;
@@ -139,6 +140,8 @@ volatile bool btn_k2_req = false;
 volatile bool btn_k4_req = false;
 volatile bool btn_k3_short_req = false;
 volatile bool btn_k3_long_req = false;
+volatile bool btn_k1_long_req = false;
+volatile bool btn_k4_long_req = false;
 volatile bool anim_dirty = false;
 
 struct AnimDef {
@@ -152,7 +155,7 @@ const AnimDef anims[] = {
   {anim_wuliao1, anim_wuliao1_frames},
   {anim_shengqi, anim_shengqi_frames},
   {anim_shengqi1, anim_shengqi1_frames},
-  {anim_jiaoao, anim_jiaoao_frames},
+  {anim_wuliao, anim_wuliao_frames},
   {anim_aojiao, anim_aojiao_frames},
   {anim_bixin, anim_bixin_frames}
 };
@@ -217,7 +220,6 @@ void task_wifi(void* arg) {
   bool led_on = false;
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
-
   for (;;) {
     if (millis() - boot_ms > REBOOT_INTERVAL_MS) {
       delay(100);
@@ -255,6 +257,16 @@ void task_wifi(void* arg) {
   }
 }
 
+void refresh_idle_text() {
+  xSemaphoreTake(screen_mutex, portMAX_DELAY);
+  if (voice_mode == 1) screen_status = "待机中·模1";
+  else if (voice_mode == 2) screen_status = "待机中·模2";
+  else screen_status = "待机中";
+  screen_text = "请说“茜特菈莉”...\n长K4:模1 长K1:模2";
+  screen_update = true;
+  xSemaphoreGive(screen_mutex);
+}
+
 int select_anim_for_status(const String& st) {
   if (st.indexOf("聆听") >= 0) return 3;
   if (st.indexOf("思考") >= 0) return 8;
@@ -286,7 +298,6 @@ String weather_code_cn(int code) {
   if (code >= 95) return "雷阵雨";
   return "未知";
 }
-
 void task_weather(void* arg) {
   static DynamicJsonDocument doc(3072);
   static WiFiClientSecure client;
@@ -328,6 +339,7 @@ void task_weather(void* arg) {
     vTaskDelay(pdMS_TO_TICKS(300));
   }
 }
+
 int wrap_to_lines(const String& s, String lines[], int maxn) {
   u8g2.setFont(u8g2_font_wqy12_t_gb2312);
   int n = 0;
@@ -337,15 +349,9 @@ int wrap_to_lines(const String& s, String lines[], int maxn) {
     String line = (nl >= 0) ? rem.substring(0, nl) : rem;
     if (nl >= 0) rem.remove(0, nl + 1);
     else rem = "";
-    if (line.length() == 0) {
-      lines[n++] = "";
-      continue;
-    }
+    if (line.length() == 0) { lines[n++] = ""; continue; }
     while (line.length() > 0 && n < maxn) {
-      if (u8g2.getUTF8Width(line.c_str()) <= 72) {
-        lines[n++] = line;
-        break;
-      }
+      if (u8g2.getUTF8Width(line.c_str()) <= 72) { lines[n++] = line; break; }
       int cut = 1, last_ok = 1;
       while (cut < (int)line.length()) {
         unsigned char c = (unsigned char)line[cut];
@@ -412,29 +418,50 @@ void draw_right_panel(const String& st, const String& txt,
 void task_button(void* arg) {
   bool last1 = false, last2 = false, last4 = false;
   uint32_t t1 = 0, t2 = 0, t4 = 0;
-  bool k3_down = false, k3_long_sent = false;
-  uint32_t k3_press_ms = 0;
+  bool k1_down = false, k1_long = false; uint32_t k1_ms = 0;
+  bool k3_down = false, k3_long = false; uint32_t k3_ms = 0;
+  bool k4_down = false, k4_long = false; uint32_t k4_ms = 0;
   for (;;) {
     uint32_t now = millis();
     bool b1 = (digitalRead(BTN_K1_PIN) == LOW);
-    if (b1 && !last1 && now - t1 > 40) { t1 = now; btn_k1_req = true; }
+    if (b1) {
+      if (!k1_down) { k1_down = true; k1_ms = now; k1_long = false; }
+      else if (!k1_long && now - k1_ms >= 800) {
+        k1_long = true;
+        btn_k1_long_req = true;
+      }
+    } else {
+      if (k1_down && !k1_long && now - k1_ms > 40) btn_k1_req = true;
+      k1_down = false;
+    }
     last1 = b1;
+
     bool b2 = (digitalRead(BTN_K2_PIN) == LOW);
     if (b2 && !last2 && now - t2 > 40) { t2 = now; btn_k2_req = true; }
     last2 = b2;
+
     bool b4 = (digitalRead(BTN_K4_PIN) == LOW);
-    if (b4 && !last4 && now - t4 > 40) { t4 = now; btn_k4_req = true; }
+    if (b4) {
+      if (!k4_down) { k4_down = true; k4_ms = now; k4_long = false; }
+      else if (!k4_long && now - k4_ms >= 800) {
+        k4_long = true;
+        btn_k4_long_req = true;
+      }
+    } else {
+      if (k4_down && !k4_long && now - k4_ms > 40) btn_k4_req = true;
+      k4_down = false;
+    }
     last4 = b4;
+
     bool b3 = (digitalRead(BTN_K3_PIN) == LOW);
     if (b3) {
-      if (!k3_down) { k3_down = true; k3_press_ms = now; k3_long_sent = false; }
-      else if (!k3_long_sent && now - k3_press_ms >= 800) {
-        k3_long_sent = true;
+      if (!k3_down) { k3_down = true; k3_ms = now; k3_long = false; }
+      else if (!k3_long && now - k3_ms >= 800) {
+        k3_long = true;
         btn_k3_long_req = true;
       }
     } else {
-      if (k3_down && !k3_long_sent && now - k3_press_ms > 40)
-        btn_k3_short_req = true;
+      if (k3_down && !k3_long && now - k3_ms > 40) btn_k3_short_req = true;
       k3_down = false;
     }
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -449,69 +476,105 @@ void task_screen(void* arg) {
     String st = screen_status, txt = screen_text, wea = weather_text;
     screen_update = false;
     xSemaphoreGive(screen_mutex);
-    bool new_standby = (st == "待机中");
+
+    bool new_standby = st.startsWith("待机中");
     if (new_standby != is_standby) {
-      is_standby = new_standby; cur_frame = 0; anim_dirty = true;
+      is_standby = new_standby;
+      cur_frame = 0;
+      anim_dirty = true;
     }
     if (btn_k1_req) {
       btn_k1_req = false;
       if (is_standby || !check_is_playing()) {
         standby_idx = (standby_idx + 1) % STANDBY_COUNT;
-        cur_frame = 0; anim_dirty = true;
+        cur_frame = 0;
+        anim_dirty = true;
       }
     }
     if (btn_k2_req) {
       btn_k2_req = false;
       if (is_standby || !check_is_playing()) {
         standby_idx = (standby_idx - 1 + STANDBY_COUNT) % STANDBY_COUNT;
-        cur_frame = 0; anim_dirty = true;
+        cur_frame = 0;
+        anim_dirty = true;
       }
+    }
+    if (btn_k1_long_req) {
+      btn_k1_long_req = false;
+      while (xQueueReceive(play_queue, &tmp_pkt, 0) == pdPASS) {}
+      set_playing(false);
+      i2s_zero_dma_buffer(I2S_SPK_NUM);
+      show_weather = false; weather_refresh = false;
+      if (voice_mode == 2) voice_mode = 0; else voice_mode = 2;
+      refresh_idle_text();
+      is_standby = true; standby_idx = 0; cur_frame = 0; anim_dirty = true;
+      uint8_t cmd = (voice_mode == 2) ? 0x07 : 0x08;
+      udp_send(&cmd, 1);
+    }
+    if (btn_k4_long_req) {
+      btn_k4_long_req = false;
+      while (xQueueReceive(play_queue, &tmp_pkt, 0) == pdPASS) {}
+      set_playing(false);
+      i2s_zero_dma_buffer(I2S_SPK_NUM);
+      show_weather = false; weather_refresh = false;
+      if (voice_mode == 1) voice_mode = 0; else voice_mode = 1;
+      refresh_idle_text();
+      is_standby = true; standby_idx = 0; cur_frame = 0; anim_dirty = true;
+      uint8_t cmd = (voice_mode == 1) ? 0x06 : 0x08;
+      udp_send(&cmd, 1);
     }
     if (btn_k3_short_req) {
       btn_k3_short_req = false;
       while (xQueueReceive(play_queue, &tmp_pkt, 0) == pdPASS) {}
-      set_playing(false); i2s_zero_dma_buffer(I2S_SPK_NUM);
+      set_playing(false);
+      i2s_zero_dma_buffer(I2S_SPK_NUM);
       show_weather = false; weather_refresh = false;
-      xSemaphoreTake(screen_mutex, portMAX_DELAY);
-      screen_status = "待机中"; screen_text = "请说“茜特菈莉”...";
-      screen_update = true; xSemaphoreGive(screen_mutex);
+      voice_mode = 0;
+      refresh_idle_text();
       is_standby = true; standby_idx = 0; cur_frame = 0; anim_dirty = true;
-      uint8_t cmd = 0x04; udp_send(&cmd, 1);
+      uint8_t cmd = 0x04;
+      udp_send(&cmd, 1);
     }
     if (btn_k3_long_req) {
       btn_k3_long_req = false;
       while (xQueueReceive(play_queue, &tmp_pkt, 0) == pdPASS) {}
-      set_playing(false); i2s_zero_dma_buffer(I2S_SPK_NUM);
+      set_playing(false);
+      i2s_zero_dma_buffer(I2S_SPK_NUM);
       show_weather = false; weather_refresh = false;
       xSemaphoreTake(screen_mutex, portMAX_DELAY);
-      screen_status = "思考中"; screen_text = "正在主动找话题...";
-      screen_update = true; xSemaphoreGive(screen_mutex);
+      screen_status = "思考中";
+      screen_text = "正在主动找话题...";
+      screen_update = true;
+      xSemaphoreGive(screen_mutex);
       cur_frame = 0; anim_dirty = true;
-      uint8_t cmd = 0x05; udp_send(&cmd, 1);
+      uint8_t cmd = 0x05;
+      udp_send(&cmd, 1);
     }
     if (btn_k4_req) {
       btn_k4_req = false;
       while (xQueueReceive(play_queue, &tmp_pkt, 0) == pdPASS) {}
-      set_playing(false); i2s_zero_dma_buffer(I2S_SPK_NUM);
+      set_playing(false);
+      i2s_zero_dma_buffer(I2S_SPK_NUM);
       if (!show_weather) {
         show_weather = true; weather_refresh = true;
         xSemaphoreTake(screen_mutex, portMAX_DELAY);
-        screen_status = "待机中"; screen_text = "正在播报天气...";
-        screen_update = true; xSemaphoreGive(screen_mutex);
+        screen_status = "待机中";
+        screen_text = "正在播报天气...";
+        screen_update = true;
+        xSemaphoreGive(screen_mutex);
         cur_frame = 0; anim_dirty = true;
         uint8_t ab = 0x04; udp_send(&ab, 1);
         uint8_t wc = 0x03; udp_send(&wc, 1);
       } else {
         show_weather = false; weather_refresh = false;
-        xSemaphoreTake(screen_mutex, portMAX_DELAY);
-        screen_status = "待机中"; screen_text = "请说“茜特菈莉”...";
-        screen_update = true; xSemaphoreGive(screen_mutex);
+        refresh_idle_text();
         cur_frame = 0; anim_dirty = true;
         uint8_t ab = 0x04; udp_send(&ab, 1);
       }
     }
-    if (is_standby) cur_anim = standby_list[standby_idx];
+        if (is_standby) cur_anim = standby_list[standby_idx];
     else cur_anim = select_anim_for_status(st);
+
     bool sw = show_weather;
     bool page_changed = (sw != last_show_wea) || (st != last_st);
     bool content_changed = (txt != last_txt) || (wea != last_wea);
@@ -524,11 +587,12 @@ void task_screen(void* arg) {
       }
     }
     if (anim_dirty) {
-      anim_dirty = false; draw_anim_frame(cur_anim, cur_frame);
+      anim_dirty = false;
+      draw_anim_frame(cur_anim, cur_frame);
       last_frame_tick = xTaskGetTickCount();
     }
     uint32_t frame_ms = (cur_anim == 4 || cur_anim == 5) ? 220 : ANIM_INTERVAL_MS;
-if (xTaskGetTickCount() - last_frame_tick >= pdMS_TO_TICKS(frame_ms)) {
+    if (xTaskGetTickCount() - last_frame_tick >= pdMS_TO_TICKS(frame_ms)) {
       last_frame_tick = xTaskGetTickCount();
       const AnimDef& ad = anims[cur_anim];
       if (ad.frames > 1) cur_frame = (cur_frame + 1) % ad.frames;
@@ -538,6 +602,7 @@ if (xTaskGetTickCount() - last_frame_tick >= pdMS_TO_TICKS(frame_ms)) {
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
+
 void task_record(void* arg) {
   int32_t raw[MIC_CHUNK];
   size_t bytes_read = 0;
@@ -545,12 +610,10 @@ void task_record(void* arg) {
   for (;;) {
     if (i2s_read(I2S_MIC_NUM, raw, sizeof(raw), &bytes_read,
                  pdMS_TO_TICKS(100)) != ESP_OK || bytes_read == 0) {
-      vTaskDelay(pdMS_TO_TICKS(5));
-      continue;
+      vTaskDelay(pdMS_TO_TICKS(5)); continue;
     }
     if (check_is_playing()) {
-      mic_buf_ptr = 0; hp_x = 0.0f; hp_y = 0.0f;
-      continue;
+      mic_buf_ptr = 0; hp_x = 0.0f; hp_y = 0.0f; continue;
     }
     int samples = bytes_read / sizeof(int32_t);
     for (int i = 0; i < samples; ++i) {
@@ -565,8 +628,7 @@ void task_record(void* arg) {
       if (mic_buf_ptr == MIC_CHUNK) {
         tx_buf[0] = UDP_HEAD;
         memcpy(tx_buf + 1, mic_buf, sizeof(mic_buf));
-        if (WiFi.status() == WL_CONNECTED)
-          udp_send(tx_buf, sizeof(tx_buf));
+        if (WiFi.status() == WL_CONNECTED) udp_send(tx_buf, sizeof(tx_buf));
         mic_buf_ptr = 0;
       }
     }
@@ -581,46 +643,37 @@ void task_udp_recv(void* arg) {
     for (int n = 0; n < 6; ++n) {
       int len = udp_receive(rx_buf, sizeof(rx_buf));
       if (len <= 0) break;
-      uint8_t cmd = rx_buf[0];
-      int payload = len - 1;
+      uint8_t cmd = rx_buf[0]; int payload = len - 1;
       if (cmd == UDP_HEAD) {
-        if (payload <= 0 || payload > (int)sizeof(pkt.data) || (payload & 1))
-          continue;
+        if (payload <= 0 || payload > (int)sizeof(pkt.data) || (payload & 1)) continue;
         pkt.len = (uint16_t)payload;
         memcpy(pkt.data, rx_buf + 1, payload);
         if (xQueueSend(play_queue, &pkt, 0) == pdTRUE) set_playing(true);
       } else if (cmd == UDP_STATUS || cmd == UDP_TEXT) {
         if (payload >= (int)sizeof(tmp_str)) payload = sizeof(tmp_str) - 1;
-        memcpy(tmp_str, rx_buf + 1, payload);
-        tmp_str[payload] = '\0';
+        memcpy(tmp_str, rx_buf + 1, payload); tmp_str[payload] = '\0';
         xSemaphoreTake(screen_mutex, portMAX_DELAY);
         if (cmd == UDP_STATUS) screen_status = String(tmp_str);
         else screen_text = String(tmp_str);
-        screen_update = true;
-        xSemaphoreGive(screen_mutex);
+        screen_update = true; xSemaphoreGive(screen_mutex);
       }
     }
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 }
-
 static bool i2s_write_all(const int16_t* buf, size_t bytes) {
   const uint8_t* p = (const uint8_t*)buf;
   size_t remaining = bytes;
   TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(120);
   while (remaining > 0) {
     size_t written = 0;
-    esp_err_t err = i2s_write(I2S_SPK_NUM, p, remaining, &written,
-                              pdMS_TO_TICKS(40));
-    if (written > 0) {
-      p += written;
-      remaining -= written;
-    }
-    if (err != ESP_OK || (written == 0 && xTaskGetTickCount() > deadline))
-      return false;
+    esp_err_t err = i2s_write(I2S_SPK_NUM, p, remaining, &written, pdMS_TO_TICKS(40));
+    if (written > 0) { p += written; remaining -= written; }
+    if (err != ESP_OK || (written == 0 && xTaskGetTickCount() > deadline)) return false;
   }
   return true;
 }
+
 static void feed_pkt(const audio_packet_t& p, bool fade_in) {
   static int16_t stereo_buf[MAX_AUDIO_BYTES];
   int samples = p.len / 2;
@@ -629,8 +682,7 @@ static void feed_pkt(const audio_packet_t& p, bool fade_in) {
   const int16_t* mono = (const int16_t*)p.data;
   for (int i = 0; i < samples; ++i) {
     int16_t s = mono[i];
-    if (fade_in && i < 96)
-      s = (int16_t)((int32_t)s * i / 96);
+    if (fade_in && i < 96) s = (int16_t)((int32_t)s * i / 96);
     stereo_buf[i * 2] = s;
     stereo_buf[i * 2 + 1] = s;
   }
@@ -644,73 +696,44 @@ void task_play(void* arg) {
   for (;;) {
     if (!active) {
       if (xQueueReceive(play_queue, &pkt, pdMS_TO_TICKS(20)) == pdPASS) {
-        active = true;
-        last_rx = xTaskGetTickCount();
-        feed_pkt(pkt, true);
-      } else {
-        vTaskDelay(pdMS_TO_TICKS(10));
-      }
+        active = true; last_rx = xTaskGetTickCount(); feed_pkt(pkt, true);
+      } else vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
     if (xQueueReceive(play_queue, &pkt, pdMS_TO_TICKS(20)) == pdPASS) {
-      feed_pkt(pkt, false);
-      last_rx = xTaskGetTickCount();
+      feed_pkt(pkt, false); last_rx = xTaskGetTickCount();
     } else {
       if (xTaskGetTickCount() - last_rx > pdMS_TO_TICKS(PLAY_IDLE_MS)) {
-        active = false;
-        set_playing(false);
-      } else {
-        vTaskDelay(pdMS_TO_TICKS(5));
-      }
+        active = false; set_playing(false);
+      } else vTaskDelay(pdMS_TO_TICKS(5));
     }
   }
 }
 
 void setup() {
-  Serial.begin(115200);
-  delay(300);
-  pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, LOW);
+  Serial.begin(115200); delay(300);
+  pinMode(LED_PIN, OUTPUT); digitalWrite(LED_PIN, LOW);
   pinMode(BTN_K1_PIN, INPUT_PULLUP);
   pinMode(BTN_K2_PIN, INPUT_PULLUP);
   pinMode(BTN_K4_PIN, INPUT_PULLUP);
   pinMode(BTN_K3_PIN, INPUT_PULLUP);
-
   udp_mutex = xSemaphoreCreateMutex();
   playing_mutex = xSemaphoreCreateMutex();
   screen_mutex = xSemaphoreCreateMutex();
   play_queue = xQueueCreate(PLAY_QUEUE_LEN, sizeof(audio_packet_t));
-  if (!udp_mutex || !playing_mutex || !screen_mutex || !play_queue) {
-    Serial.println("FreeRTOS 对象创建失败");
+  if (!udp_mutex || !playing_mutex || !screen_mutex || !play_queue)
     while (true) delay(1000);
-  }
-
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
-  tft.initR(INITR_BLACKTAB);
-  tft.setSPISpeed(16000000);
-  tft.setRotation(3);
-  tft.fillScreen(ST77XX_BLACK);
-  u8g2.begin(tft);
-  u8g2.setFont(u8g2_font_wqy12_t_gb2312);
-
+  tft.initR(INITR_BLACKTAB); tft.setSPISpeed(16000000);
+  tft.setRotation(3); tft.fillScreen(ST77XX_BLACK);
+  u8g2.begin(tft); u8g2.setFont(u8g2_font_wqy12_t_gb2312);
   if (i2s_driver_install(I2S_MIC_NUM, &i2s_mic_cfg, 0, NULL) != ESP_OK ||
-      i2s_set_pin(I2S_MIC_NUM, &i2s_mic_pins) != ESP_OK) {
-    Serial.println("麦克风 I2S 初始化失败");
-    while (true) delay(1000);
-  }
+      i2s_set_pin(I2S_MIC_NUM, &i2s_mic_pins) != ESP_OK) while (true) delay(1000);
   i2s_zero_dma_buffer(I2S_MIC_NUM);
-
   if (i2s_driver_install(I2S_SPK_NUM, &i2s_spk_cfg, 0, NULL) != ESP_OK ||
-      i2s_set_pin(I2S_SPK_NUM, &i2s_spk_pins) != ESP_OK) {
-    Serial.println("扬声器 I2S 初始化失败");
-    while (true) delay(1000);
-  }
+      i2s_set_pin(I2S_SPK_NUM, &i2s_spk_pins) != ESP_OK) while (true) delay(1000);
   i2s_zero_dma_buffer(I2S_SPK_NUM);
-
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.begin(ssid, password);
-
+  WiFi.mode(WIFI_STA); WiFi.setSleep(false); WiFi.begin(ssid, password);
   xTaskCreatePinnedToCore(task_wifi, "wifi", 12288, NULL, 2, NULL, 0);
   xTaskCreatePinnedToCore(task_button, "btn", 4096, NULL, 3, NULL, 0);
   xTaskCreatePinnedToCore(task_screen, "screen", 16384, NULL, 1, NULL, 0);
@@ -720,6 +743,4 @@ void setup() {
   xTaskCreatePinnedToCore(task_play, "play", 8192, NULL, 6, NULL, 1);
 }
 
-void loop() {
-  vTaskDelay(pdMS_TO_TICKS(1000));
-}
+void loop() { vTaskDelay(pdMS_TO_TICKS(1000)); }
