@@ -118,7 +118,7 @@ int mic_buf_ptr = 0;
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_RST);
 U8G2_FOR_ADAFRUIT_GFX u8g2;
 
-int voice_mode = 0; // 0:edge 1:flash 2:plus
+int voice_mode = 0;
 String screen_status = "待机中";
 String screen_text = "请说“茜特菈莉”...\n长K4:模1 长K1:模2";
 String weather_text = "惠城区\n--度\n--";
@@ -416,13 +416,14 @@ void draw_right_panel(const String& st, const String& txt,
   prev_total = total;
 }
 void task_button(void* arg) {
-  bool last1 = false, last2 = false, last4 = false;
-  uint32_t t1 = 0, t2 = 0, t4 = 0;
+  bool last2 = false;
+  uint32_t t2 = 0;
   bool k1_down = false, k1_long = false; uint32_t k1_ms = 0;
   bool k3_down = false, k3_long = false; uint32_t k3_ms = 0;
   bool k4_down = false, k4_long = false; uint32_t k4_ms = 0;
   for (;;) {
     uint32_t now = millis();
+
     bool b1 = (digitalRead(BTN_K1_PIN) == LOW);
     if (b1) {
       if (!k1_down) { k1_down = true; k1_ms = now; k1_long = false; }
@@ -434,7 +435,6 @@ void task_button(void* arg) {
       if (k1_down && !k1_long && now - k1_ms > 40) btn_k1_req = true;
       k1_down = false;
     }
-    last1 = b1;
 
     bool b2 = (digitalRead(BTN_K2_PIN) == LOW);
     if (b2 && !last2 && now - t2 > 40) { t2 = now; btn_k2_req = true; }
@@ -451,7 +451,6 @@ void task_button(void* arg) {
       if (k4_down && !k4_long && now - k4_ms > 40) btn_k4_req = true;
       k4_down = false;
     }
-    last4 = b4;
 
     bool b3 = (digitalRead(BTN_K3_PIN) == LOW);
     if (b3) {
@@ -464,6 +463,7 @@ void task_button(void* arg) {
       if (k3_down && !k3_long && now - k3_ms > 40) btn_k3_short_req = true;
       k3_down = false;
     }
+
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
@@ -504,10 +504,12 @@ void task_screen(void* arg) {
       while (xQueueReceive(play_queue, &tmp_pkt, 0) == pdPASS) {}
       set_playing(false);
       i2s_zero_dma_buffer(I2S_SPK_NUM);
-      show_weather = false; weather_refresh = false;
+      show_weather = false;
+      weather_refresh = false;
       if (voice_mode == 2) voice_mode = 0; else voice_mode = 2;
       refresh_idle_text();
       is_standby = true; standby_idx = 0; cur_frame = 0; anim_dirty = true;
+      uint8_t ab = 0x04; udp_send(&ab, 1);
       uint8_t cmd = (voice_mode == 2) ? 0x07 : 0x08;
       udp_send(&cmd, 1);
     }
@@ -516,10 +518,12 @@ void task_screen(void* arg) {
       while (xQueueReceive(play_queue, &tmp_pkt, 0) == pdPASS) {}
       set_playing(false);
       i2s_zero_dma_buffer(I2S_SPK_NUM);
-      show_weather = false; weather_refresh = false;
+      show_weather = false;
+      weather_refresh = false;
       if (voice_mode == 1) voice_mode = 0; else voice_mode = 1;
       refresh_idle_text();
       is_standby = true; standby_idx = 0; cur_frame = 0; anim_dirty = true;
+      uint8_t ab = 0x04; udp_send(&ab, 1);
       uint8_t cmd = (voice_mode == 1) ? 0x06 : 0x08;
       udp_send(&cmd, 1);
     }
@@ -532,8 +536,8 @@ void task_screen(void* arg) {
       voice_mode = 0;
       refresh_idle_text();
       is_standby = true; standby_idx = 0; cur_frame = 0; anim_dirty = true;
-      uint8_t cmd = 0x04;
-      udp_send(&cmd, 1);
+      uint8_t ab = 0x04; udp_send(&ab, 1);
+      uint8_t cmd = 0x08; udp_send(&cmd, 1);
     }
     if (btn_k3_long_req) {
       btn_k3_long_req = false;
@@ -547,8 +551,7 @@ void task_screen(void* arg) {
       screen_update = true;
       xSemaphoreGive(screen_mutex);
       cur_frame = 0; anim_dirty = true;
-      uint8_t cmd = 0x05;
-      udp_send(&cmd, 1);
+      uint8_t cmd = 0x05; udp_send(&cmd, 1);
     }
     if (btn_k4_req) {
       btn_k4_req = false;
@@ -563,7 +566,6 @@ void task_screen(void* arg) {
         screen_update = true;
         xSemaphoreGive(screen_mutex);
         cur_frame = 0; anim_dirty = true;
-        uint8_t ab = 0x04; udp_send(&ab, 1);
         uint8_t wc = 0x03; udp_send(&wc, 1);
       } else {
         show_weather = false; weather_refresh = false;
@@ -602,7 +604,6 @@ void task_screen(void* arg) {
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
-
 void task_record(void* arg) {
   int32_t raw[MIC_CHUNK];
   size_t bytes_read = 0;
@@ -610,10 +611,14 @@ void task_record(void* arg) {
   for (;;) {
     if (i2s_read(I2S_MIC_NUM, raw, sizeof(raw), &bytes_read,
                  pdMS_TO_TICKS(100)) != ESP_OK || bytes_read == 0) {
-      vTaskDelay(pdMS_TO_TICKS(5)); continue;
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
     }
     if (check_is_playing()) {
-      mic_buf_ptr = 0; hp_x = 0.0f; hp_y = 0.0f; continue;
+      mic_buf_ptr = 0;
+      hp_x = 0.0f;
+      hp_y = 0.0f;
+      continue;
     }
     int samples = bytes_read / sizeof(int32_t);
     for (int i = 0; i < samples; ++i) {
@@ -628,7 +633,8 @@ void task_record(void* arg) {
       if (mic_buf_ptr == MIC_CHUNK) {
         tx_buf[0] = UDP_HEAD;
         memcpy(tx_buf + 1, mic_buf, sizeof(mic_buf));
-        if (WiFi.status() == WL_CONNECTED) udp_send(tx_buf, sizeof(tx_buf));
+        if (WiFi.status() == WL_CONNECTED)
+          udp_send(tx_buf, sizeof(tx_buf));
         mic_buf_ptr = 0;
       }
     }
@@ -643,19 +649,23 @@ void task_udp_recv(void* arg) {
     for (int n = 0; n < 6; ++n) {
       int len = udp_receive(rx_buf, sizeof(rx_buf));
       if (len <= 0) break;
-      uint8_t cmd = rx_buf[0]; int payload = len - 1;
+      uint8_t cmd = rx_buf[0];
+      int payload = len - 1;
       if (cmd == UDP_HEAD) {
-        if (payload <= 0 || payload > (int)sizeof(pkt.data) || (payload & 1)) continue;
+        if (payload <= 0 || payload > (int)sizeof(pkt.data) || (payload & 1))
+          continue;
         pkt.len = (uint16_t)payload;
         memcpy(pkt.data, rx_buf + 1, payload);
         if (xQueueSend(play_queue, &pkt, 0) == pdTRUE) set_playing(true);
       } else if (cmd == UDP_STATUS || cmd == UDP_TEXT) {
         if (payload >= (int)sizeof(tmp_str)) payload = sizeof(tmp_str) - 1;
-        memcpy(tmp_str, rx_buf + 1, payload); tmp_str[payload] = '\0';
+        memcpy(tmp_str, rx_buf + 1, payload);
+        tmp_str[payload] = '\0';
         xSemaphoreTake(screen_mutex, portMAX_DELAY);
         if (cmd == UDP_STATUS) screen_status = String(tmp_str);
         else screen_text = String(tmp_str);
-        screen_update = true; xSemaphoreGive(screen_mutex);
+        screen_update = true;
+        xSemaphoreGive(screen_mutex);
       }
     }
     vTaskDelay(pdMS_TO_TICKS(2));
@@ -667,9 +677,14 @@ static bool i2s_write_all(const int16_t* buf, size_t bytes) {
   TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(120);
   while (remaining > 0) {
     size_t written = 0;
-    esp_err_t err = i2s_write(I2S_SPK_NUM, p, remaining, &written, pdMS_TO_TICKS(40));
-    if (written > 0) { p += written; remaining -= written; }
-    if (err != ESP_OK || (written == 0 && xTaskGetTickCount() > deadline)) return false;
+    esp_err_t err = i2s_write(I2S_SPK_NUM, p, remaining, &written,
+                              pdMS_TO_TICKS(40));
+    if (written > 0) {
+      p += written;
+      remaining -= written;
+    }
+    if (err != ESP_OK || (written == 0 && xTaskGetTickCount() > deadline))
+      return false;
   }
   return true;
 }
@@ -682,7 +697,8 @@ static void feed_pkt(const audio_packet_t& p, bool fade_in) {
   const int16_t* mono = (const int16_t*)p.data;
   for (int i = 0; i < samples; ++i) {
     int16_t s = mono[i];
-    if (fade_in && i < 96) s = (int16_t)((int32_t)s * i / 96);
+    if (fade_in && i < 96)
+      s = (int16_t)((int32_t)s * i / 96);
     stereo_buf[i * 2] = s;
     stereo_buf[i * 2 + 1] = s;
   }
@@ -696,23 +712,33 @@ void task_play(void* arg) {
   for (;;) {
     if (!active) {
       if (xQueueReceive(play_queue, &pkt, pdMS_TO_TICKS(20)) == pdPASS) {
-        active = true; last_rx = xTaskGetTickCount(); feed_pkt(pkt, true);
-      } else vTaskDelay(pdMS_TO_TICKS(10));
+        active = true;
+        last_rx = xTaskGetTickCount();
+        feed_pkt(pkt, true);
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(10));
+      }
       continue;
     }
     if (xQueueReceive(play_queue, &pkt, pdMS_TO_TICKS(20)) == pdPASS) {
-      feed_pkt(pkt, false); last_rx = xTaskGetTickCount();
+      feed_pkt(pkt, false);
+      last_rx = xTaskGetTickCount();
     } else {
       if (xTaskGetTickCount() - last_rx > pdMS_TO_TICKS(PLAY_IDLE_MS)) {
-        active = false; set_playing(false);
-      } else vTaskDelay(pdMS_TO_TICKS(5));
+        active = false;
+        set_playing(false);
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
     }
   }
 }
 
 void setup() {
-  Serial.begin(115200); delay(300);
-  pinMode(LED_PIN, OUTPUT); digitalWrite(LED_PIN, LOW);
+  Serial.begin(115200);
+  delay(300);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
   pinMode(BTN_K1_PIN, INPUT_PULLUP);
   pinMode(BTN_K2_PIN, INPUT_PULLUP);
   pinMode(BTN_K4_PIN, INPUT_PULLUP);
@@ -721,19 +747,32 @@ void setup() {
   playing_mutex = xSemaphoreCreateMutex();
   screen_mutex = xSemaphoreCreateMutex();
   play_queue = xQueueCreate(PLAY_QUEUE_LEN, sizeof(audio_packet_t));
-  if (!udp_mutex || !playing_mutex || !screen_mutex || !play_queue)
+  if (!udp_mutex || !playing_mutex || !screen_mutex || !play_queue) {
+    Serial.println("FreeRTOS 对象创建失败");
     while (true) delay(1000);
+  }
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
-  tft.initR(INITR_BLACKTAB); tft.setSPISpeed(16000000);
-  tft.setRotation(3); tft.fillScreen(ST77XX_BLACK);
-  u8g2.begin(tft); u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+  tft.initR(INITR_BLACKTAB);
+  tft.setSPISpeed(16000000);
+  tft.setRotation(3);
+  tft.fillScreen(ST77XX_BLACK);
+  u8g2.begin(tft);
+  u8g2.setFont(u8g2_font_wqy12_t_gb2312);
   if (i2s_driver_install(I2S_MIC_NUM, &i2s_mic_cfg, 0, NULL) != ESP_OK ||
-      i2s_set_pin(I2S_MIC_NUM, &i2s_mic_pins) != ESP_OK) while (true) delay(1000);
+      i2s_set_pin(I2S_MIC_NUM, &i2s_mic_pins) != ESP_OK) {
+    Serial.println("麦克风 I2S 初始化失败");
+    while (true) delay(1000);
+  }
   i2s_zero_dma_buffer(I2S_MIC_NUM);
   if (i2s_driver_install(I2S_SPK_NUM, &i2s_spk_cfg, 0, NULL) != ESP_OK ||
-      i2s_set_pin(I2S_SPK_NUM, &i2s_spk_pins) != ESP_OK) while (true) delay(1000);
+      i2s_set_pin(I2S_SPK_NUM, &i2s_spk_pins) != ESP_OK) {
+    Serial.println("扬声器 I2S 初始化失败");
+    while (true) delay(1000);
+  }
   i2s_zero_dma_buffer(I2S_SPK_NUM);
-  WiFi.mode(WIFI_STA); WiFi.setSleep(false); WiFi.begin(ssid, password);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(ssid, password);
   xTaskCreatePinnedToCore(task_wifi, "wifi", 12288, NULL, 2, NULL, 0);
   xTaskCreatePinnedToCore(task_button, "btn", 4096, NULL, 3, NULL, 0);
   xTaskCreatePinnedToCore(task_screen, "screen", 16384, NULL, 1, NULL, 0);
@@ -743,4 +782,6 @@ void setup() {
   xTaskCreatePinnedToCore(task_play, "play", 8192, NULL, 6, NULL, 1);
 }
 
-void loop() { vTaskDelay(pdMS_TO_TICKS(1000)); }
+void loop() {
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}
